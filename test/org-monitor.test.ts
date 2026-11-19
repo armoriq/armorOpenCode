@@ -40,6 +40,7 @@ beforeEach(async () => {
   });
   delete r.mode;
   delete r.onNotice;
+  delete r.openSession;
   r.sessions = createSessionStore(mkdtempSync(path.join(tmpdir(), "aoc-monitor-")), () => r.mode());
   rt = r;
   rt.setBundle(agentWith([entry("Floor", "org", "active", { bash: "block" }), entry("No writes", "agent", "active", { write: "hold" })]));
