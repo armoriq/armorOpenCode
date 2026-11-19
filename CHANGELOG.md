@@ -8,6 +8,13 @@ To release, open a pull request that sets `version` in `package.json` and rename
 
 ### Added
 - Workspace Monitor. Signed in, the plugin follows the mode set on the Tools Monitor page: Quiet (the default) runs every call and records on its audit row what Block would have done (`would_be`, `would_be_code`, `would_be_reason`); Show in chat also shows a notice for each such call; Block enforces as before. In Quiet and Show in chat no intent plan is required, no approval request is filed and a backend outage blocks nothing. `ARMORIQ_ORG_MODE=enforce` forces Block on one machine. Requests send `X-ArmorIQ-Monitor-Aware: 1`.
+- Durable health reporting to `/iap/client-events` and a `Health:` status line for pending events and dead letters.
+- Prompt run reporting behind `ARMORIQ_RUN_REPORTING_ENABLED=true`, off by default, with local recovery and pending report status.
+
+### Fixed
+- Recovered runs retain counts when parallel tool calls commit out of order. OpenCode 2 skips run hashing when reporting is off.
+- Organization holds retain every row and retry from 5 minutes up to 1 hour. Sent health events keep their original contents, including after a lost reply.
+- Whole batch run and health refusals follow the outbox split and refusal rules instead of retrying unchanged forever.
 
 ### Changed
 - The plugin, installer and uninstaller now use the production SDK package `@armoriq/sdk` 0.8.24 instead of `@armoriq/sdk-dev`, and the sign in command is `npx -y @armoriq/sdk@^0.8.24 login`. Every SDK call is still given the configured backend, so a staging install (`ARMORIQ_BACKEND_URL=https://staging-api.armoriq.ai` or a `backendUrl` plugin option) keeps reporting to staging. Existing logins in `~/.armoriq/credentials.json` carry over.
