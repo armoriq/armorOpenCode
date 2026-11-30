@@ -15,7 +15,7 @@ export const V2_INTENT_DIRECTIVE = [
   "{",
   '  "goal": "<one-line summary of the task>",',
   '  "steps": [',
-  '    { "action": "<tool name, e.g. shell, write, edit, subagent>", "description": "<why this step is needed>", "metadata": { "inputs": { /* expected tool parameters, optional */ } } }',
+  '    { "action": "<tool name, e.g. shell, write, edit, subagent>", "description": "<why this step is needed>", "arguments": { /* expected tool parameters, optional */ } }',
   "  ]",
   "}",
   "",
@@ -96,7 +96,7 @@ function planTools(host: ArmorHost, parentOf: (sessionID: string) => Promise<str
           goal: { type: "string", description: "One-line summary of what the plan accomplishes" },
           steps: {
             anyOf: [{ type: "array", items: { type: "object" } }, { type: "string" }],
-            description: "Ordered list of {action, description, metadata.inputs} steps (array, or JSON-stringified array)",
+            description: "Ordered list of {action, description, arguments} steps (array, or JSON-stringified array)",
           },
           plan: { ...planInput, description: "Alternative: pass the whole plan as an object or JSON string" },
           reason: { type: "string", description: "Required when revising an already registered plan: why the plan changed" },

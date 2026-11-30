@@ -23,6 +23,16 @@ function call(tool: string, args: Record<string, unknown> = {}) {
 }
 
 describe("parsePlan", () => {
+  test("canonical arguments win over legacy metadata and preserve the plan hash", () => {
+    const inputs = { command: "bun test" };
+    const legacy = { goal: "test", steps: [{ action: "Bash", metadata: { inputs } }] };
+    const canonical = {
+      goal: "test",
+      steps: [{ action: "Bash", arguments: inputs, metadata: { inputs: { command: "stale" } } }],
+    };
+    expect(parsePlan(canonical, 1, "m1")).toEqual(parsePlan(legacy, 1, "m1"));
+  });
+
   test("parses the canonical shape into OpenCode tool names", () => {
     const r = parsePlan(ARGS, 2, "msg-9");
     expect(r.ok).toBe(true);
@@ -68,7 +78,7 @@ describe("parsePlan", () => {
     expect(parsePlan({ steps: ARGS.steps }, 1, "m")).toEqual({ ok: false, error: "goal: a one-line summary is required" });
     expect(parsePlan({ goal: "x", steps: [] }, 1, "m")).toEqual({
       ok: false,
-      error: "steps: a non-empty array of {action, description?, metadata?: {inputs?}} is required",
+      error: "steps: a non-empty array of {action, description?, arguments?} is required",
     });
     expect(parsePlan({ goal: "x", steps: "[not json" }, 1, "m").ok).toBe(false);
     expect(parsePlan({ goal: "x", steps: [{ description: "no action" }] }, 1, "m")).toEqual({
