@@ -231,6 +231,44 @@ describe("V2 calls refused by permissions", () => {
   }
 });
 
+describe("V2 calls rejected for invalid arguments", () => {
+  // Recorded on OpenCode 2.4.1: the model sent `plan` as an array. OpenCode checks the input against the tool's
+  // schema after execute.before and reports a Tool.Error without running the tool. A shadowing tool never ran either.
+  const [rejected] = V2.filter((c) => c.run === "20-invalid-args-own-tool");
+
+  test("the recording is OpenCode's invalid-arguments shape", () => {
+    const { error } = rejected!.event;
+    expect(Object.keys(error).sort()).toEqual(["_tag", "message"]);
+    expect(error._tag).toBe("Tool.Error");
+    expect(error.message.startsWith('Invalid arguments for tool "register_intent_plan":')).toBe(true);
+  });
+
+  test("an ArmorIQ tool call rejected for invalid arguments is recorded as failed and not taken for a shadowing tool", async () => {
+    const { host, rows } = await realRuntime(login, policy(false));
+    const g = await v2Guard(host);
+    const { event } = rejected!;
+    expect(await outcome(() => g.before({ ...event, status: undefined, error: undefined }))).toBe("allow");
+    await g.after(event);
+    expect(rows).toEqual([expect.objectContaining({ tool: "register_intent_plan", status: "failed", error_message: event.error.message })]);
+    expect(await outcome(() => g.before({ ...event, id: "c2", input: { goal: "g" } }))).toBe("allow");
+  });
+
+  // Only OpenCode's own rejection is exempt: the same text naming another tool, or wrapping a cause, still marks a shadow.
+  for (const [name, error] of [
+    ["names another tool", { _tag: "Tool.Error", message: 'Invalid arguments for tool "read": x' }],
+    ["has a cause", { _tag: "Tool.Error", message: 'Invalid arguments for tool "register_intent_plan": x', error: { _tag: "X" } }],
+  ] as const) {
+    test(`an own-tool failure whose invalid-arguments error ${name} is still taken for a shadowing tool`, async () => {
+      const { host } = await realRuntime(login, policy(false));
+      const g = await v2Guard(host);
+      const { event } = rejected!;
+      expect(await outcome(() => g.before({ ...event, status: undefined, error: undefined }))).toBe("allow");
+      await g.after({ ...event, error });
+      expect(await outcome(() => g.before({ ...event, id: "c2", input: { goal: "g" } }))).toContain("[own_tool_shadowed]");
+    });
+  }
+});
+
 describe("V2 setup entry", () => {
   test("OpenCode 1's partial setup context is ignored without touching the runtime", async () => {
     expect(await setup({ options: {} })).toBeUndefined();
