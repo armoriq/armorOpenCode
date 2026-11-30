@@ -30,9 +30,15 @@ function parse(value: unknown, cacheFile = false): OrgMode | null {
   return { mode: m, notices: (cacheFile ? notices : monitorNotices) === true };
 }
 
-// The workspace the answer belongs to, without keeping the key itself on disk.
+// A persisted answer is scoped to a backend, workspace, and member.
+const cacheScopeOf = (login: Login) =>
+  login.orgId && login.userId
+    ? createHash("sha256").update(JSON.stringify([login.backend, login.orgId, login.userId])).digest("hex")
+    : null;
+
+// Incomplete profiles may reuse an answer only in this process.
 const workspaceOf = (login: Login) =>
-  createHash("sha256").update(`${login.backend}\n${login.orgId || login.apiKey}`).digest("hex").slice(0, 32);
+  cacheScopeOf(login) ?? JSON.stringify([login.backend, login.orgId, login.userId, login.apiKey]);
 
 export async function fetchOrgMode(login: Login): Promise<OrgMode | null | "unauthorized"> {
   const res = await fetch(`${login.backend}/policies/profiles/active`, {
@@ -97,7 +103,8 @@ export function createOrgMode(
           if (!next || workspace !== latest || (next.mode === cached?.mode && next.notices === cached.notices && workspace === cachedFor)) return;
           cached = next;
           cachedFor = workspace;
-          save(next, workspace);
+          const scope = cacheScopeOf(login);
+          if (scope) save(next, scope);
           log.info("workspace mode changed", { mode: next.mode, notices: next.notices });
         })
         .catch((error: unknown) => log.warn("workspace mode fetch failed", { error: String(error) }))
