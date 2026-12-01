@@ -4,14 +4,19 @@ import { toAuditRow } from "./core/audit.ts";
 import type { BuiltinContext } from "./core/builtin-rules.ts";
 import { capabilityOf, type Capability } from "./core/capability.ts";
 import { decide } from "./core/decide.ts";
+import { evaluateV2, MCP_REVIEW_RULE, type V2Outcome } from "./core/policy-v2.ts";
 import { stepUsage, titleFromSession } from "./core/usage.ts";
+import { resolveHold } from "./io/backend-approval.ts";
 import { probeBackend } from "./io/backend-health.ts";
 import { createCredentials, type Credentials } from "./io/credentials.ts";
+import { loginCommand } from "./reach/login.ts";
 import { createAuditPump, type AuditPump } from "./pumps/audit.ts";
 import { createTokenPump } from "./pumps/token.ts";
 import { createTracePump, type TracePump } from "./pumps/traces.ts";
 import { createUsagePump, type UsagePump } from "./pumps/usage.ts";
 import { createBackendPosture, type BackendPosture } from "./state/backend-posture.ts";
+import { createPolicyBundle, REVALIDATE_MS, type PolicyBundle } from "./state/policy-bundle.ts";
+import { createOrgMode, orgModeForced, type OrgModeSource } from "./state/org-mode.ts";
 import { createPolicySource, type PolicySource } from "./state/policy-source.ts";
 import { createSessionStore, type SessionStore } from "./state/sessions.ts";
 import { OWN_TOOL_NAMES } from "./tools/intent.ts";
@@ -28,31 +33,58 @@ export class GuardDenied extends Error {
 }
 
 function denialMessage(d: Exclude<Decision, { kind: "allow" }>): string {
+  if (d.kind === "hold" && d.requestId) {
+    return (
+      `ArmorIQ: ${d.reason}. Approval request ${d.requestId} is waiting for another workspace member. ` +
+      "This call was not run; retry it with the same arguments after the request is approved."
+    );
+  }
   if (d.kind === "hold") return `ArmorIQ: approval required (${d.reason}). This call was not run.`;
   return `ArmorIQ blocked this call [${d.code}]: ${d.reason}`;
 }
 
-type Pending = { call: ToolCall; decision: Decision; at: number; capability: Capability };
+type Pending = { call: ToolCall; decision: Decision; at: number; capability: Capability; orgMonitor: boolean };
 
 // A rule's own block stands. Anything that would run or wait for approval needs the backend, and so does
 // the fix for a missing plan or an expired token: re-registering mints a token.
 const NEEDS_BACKEND: ReadonlySet<string> = new Set(["intent_plan_missing", "intent_token_expired"]);
 const waitsOnBackend = (d: Decision) => d.kind !== "deny" || NEEDS_BACKEND.has(d.code);
 
+// Rollback switch: ARMORIQ_POLICY_V2=0 turns workspace (v2) policies off and leaves the local policy alone.
+const V2_ENABLED = process.env.ARMORIQ_POLICY_V2 !== "0";
+
+const MONITOR_NOTE = { deny: "ArmorIQ would block this call in Enforce", hold: "ArmorIQ would ask for approval here in Enforce" };
+
+export function monitorNote(d: Exclude<Decision, { kind: "allow" }>): string {
+  const why = d.reason.split("\n")[0]!.slice(0, 200);
+  return `${MONITOR_NOTE[d.kind]}${why ? ` (${why})` : ""}. Monitor let it run.`;
+}
+
+export type NoticeListener = (sessionId: SessionID, text: string) => void;
+
+export const BUNDLE_HINT = "the ArmorIQ workspace policy could not be loaded, so only read calls run. Run `/armor status` to check it, then retry.";
+const loginRequired = (refused: Login) =>
+  `ArmorIQ rejected the saved API key, so only read calls run. Run \`${loginCommand(refused.backend)}\` to sign in again, then retry.`;
+
 export const UNREACHABLE_HINT = "the ArmorIQ backend is unreachable, so only read calls run. Run `/armor status` to check it, then retry.";
 
 export class Runtime {
   readonly sessions: SessionStore;
   readonly policy: PolicySource;
+  readonly bundle: PolicyBundle;
   readonly audit: AuditPump;
   readonly usage: UsagePump;
   readonly traces: TracePump;
   readonly tokens: Pump & { revoke(sessionId: string): void };
   readonly credentials: Credentials;
   readonly posture: BackendPosture;
+  readonly org: OrgModeSource;
+  private readonly noticeListeners = new Set<NoticeListener>();
   readonly shadowedTools = new Set<string>();
   private readonly pending = new Map<string, Pending>();
   private readonly messageModel = new Map<string, string>();
+  // The workspace answer each new session asked for; calls that start before it is in wait for it.
+  private readonly orgReady = new Map<SessionID, Promise<void>>();
   private readonly builtin: BuiltinContext;
 
   constructor(readonly log: Log, backend?: string) {
@@ -65,6 +97,10 @@ export class Runtime {
     });
     const report = this.posture.report;
     this.policy = createPolicySource(path.join(DATA_DIR, "policy.json"), log);
+    this.org = createOrgMode(path.join(DATA_DIR, "org-mode.json"), log, undefined, (reason, refused) => {
+      if (this.login()?.apiKey === refused.apiKey) this.credentials.markSignedOut(reason);
+    });
+    this.bundle = createPolicyBundle({ log, login: () => this.login(), enabled: V2_ENABLED, report });
     this.sessions = createSessionStore(path.join(DATA_DIR, "sessions"), () => this.mode());
     const login = () => this.login();
     this.audit = createAuditPump({ dataDir: DATA_DIR, login, log, report, relogin: (reason) => this.credentials.markRelogin(reason) });
@@ -79,17 +115,35 @@ export class Runtime {
     return this.credentials.current();
   }
 
+  // Signed in, the workspace picks the mode on the Tools Monitor page; signed out is always monitor.
   mode(): Mode {
-    return this.login() ? "enforce" : "monitor";
+    if (!this.login()) return "monitor";
+    return orgModeForced() || this.org.current(this.login()).mode === "enforce" ? "enforce" : "monitor";
+  }
+
+  // Show in chat: the host shows the user what Enforce would have done. Returns the unsubscribe.
+  onNotice(listener: NoticeListener): () => void {
+    this.noticeListeners.add(listener);
+    return () => this.noticeListeners.delete(listener);
   }
 
   async before(call: ToolCall): Promise<void> {
+    this.ensureSession(call.sessionId);
+    // Every call that starts before the answer is in waits for it, parallel first calls included.
+    await this.orgReady.get(call.sessionId);
     const now = Date.now();
     const session = this.ensureSession(call.sessionId);
     const capability = capabilityOf(call.tool, this.builtin.ownTools);
+    const login = this.login();
+    // Workspace Monitor: every check runs and nothing is stopped, so no outage check and no approval request.
+    const orgMonitor = login !== null && session.mode === "monitor";
+    if (login && V2_ENABLED) await this.refreshBundle(login);
     let decision: Decision;
+    let v2: V2Outcome | null = null;
     try {
+      v2 = login && V2_ENABLED ? this.v2Outcome(login, call, now) : null;
       decision = decide({
+        v2,
         policy: this.policy.current(),
         session,
         root: this.sessions.root(call.sessionId),
@@ -101,19 +155,27 @@ export class Runtime {
       this.log.error("decide failed", { error: String(error), tool: call.tool });
       decision = { kind: "deny", code: "internal_error", reason: "guard error", ruleId: null };
     }
-    const login = this.login();
-    if (login && waitsOnBackend(decision)) {
+    if (login && !orgMonitor && waitsOnBackend(decision)) {
       if (capability === "read") this.posture.warm(login);
       else if ((await this.posture.check(login)) === "unreachable") {
         decision = { kind: "deny", code: "backend_unreachable", reason: UNREACHABLE_HINT, ruleId: null };
       }
     }
+    if (login && !orgMonitor && V2_ENABLED && decision.kind !== "deny" && capability !== "read" && !this.builtin.ownTools.has(call.tool) && this.bundle.state(login).status !== "current") {
+      decision = { kind: "deny", code: "policy_bundle_unavailable", reason: BUNDLE_HINT, ruleId: null };
+    }
+    if (login && !orgMonitor && decision.kind === "hold" && decision.approvable) decision = await this.resolveV2Hold(login, call, decision, v2?.enforced?.reviewTool);
     this.traces.record({ kind: "decision", call, decision, at: now });
 
-    const outage = decision.kind === "deny" && decision.code === "backend_unreachable";
+    if (orgMonitor && decision.kind !== "allow" && this.org.current(login).notices) this.notice(call.sessionId, monitorNote(decision));
+    const refused = login ? null : this.credentials.refused();
+    if (refused && (decision.kind === "hold" || (decision.kind === "allow" && capability !== "read"))) {
+      decision = { kind: "deny", code: "login_required", reason: loginRequired(refused), ruleId: null };
+    }
+    const outage = decision.kind === "deny" && (decision.code === "backend_unreachable" || refused !== null);
     if (decision.kind === "allow" || (session.mode === "monitor" && !outage)) {
       if (decision.kind === "allow" && decision.stepIndex !== null) this.sessions.advance(call.sessionId, decision.stepIndex);
-      this.pending.set(call.callId, { call, decision, at: now, capability });
+      this.pending.set(call.callId, { call, decision, at: now, capability, orgMonitor });
       deepFreeze(call.args);
       return;
     }
@@ -121,12 +183,52 @@ export class Runtime {
     throw new GuardDenied(decision);
   }
 
+  // OpenCode has no approval prompt: a member approves the request in ArmorIQ and the model retries the call.
+  // Anything short of the backend's allow keeps the call stopped, as a hold so the plan stays usable.
+  private async resolveV2Hold(login: Login, call: ToolCall, hold: Extract<Decision, { kind: "hold" }>, reviewTool?: { name: string; server: string }): Promise<Decision> {
+    const { approvable, ...held } = hold;
+    const root = this.sessions.root(call.sessionId);
+    const token = root.token;
+    if (!root.plan || token?.status !== "active") {
+      return { ...held, reason: `${hold.reason}, but this session has no intent plan to file the approval under. Call register_intent_plan, then retry` };
+    }
+    if (hold.ruleId === MCP_REVIEW_RULE && !reviewTool) return { ...held, reason: `${hold.reason}; the MCP tool identity is ambiguous` };
+    const outcome = await resolveHold(login, {
+      tool: reviewTool?.name ?? call.tool,
+      args: call.args,
+      planId: root.plan.id,
+      jwt: token.jwt,
+      ...(reviewTool ? { reviewServer: reviewTool.server } : {}),
+    });
+    switch (outcome.action) {
+      case "allow":
+        return { kind: "allow", stepIndex: approvable!.stepIndex, paramMismatch: approvable!.paramMismatch, ...(hold.policy ? { policy: hold.policy } : {}) };
+      case "block":
+        return { kind: "deny", code: "policy_v2_block", reason: outcome.reason, ruleId: hold.ruleId, ...(hold.policy ? { policy: hold.policy } : {}) };
+      default:
+        if ("requestId" in outcome) return { ...held, requestId: outcome.requestId };
+        this.log.warn("policy v2 hold could not be filed for approval", { tool: call.tool, error: outcome.error });
+        return { ...held, reason: `${hold.reason}; the approval request could not be filed (${outcome.error}). Retry later` };
+    }
+  }
+
+  private async refreshBundle(login: Login): Promise<void> {
+    if (this.bundle.state(login).status !== "current") await this.bundle.refresh(login, REVALIDATE_MS);
+    else void this.bundle.refresh(login, REVALIDATE_MS);
+  }
+
+  private v2Outcome(login: Login, call: ToolCall, now: number): V2Outcome | null {
+    const state = this.bundle.state(login);
+    if (state.status === "unavailable" || !state.agent) return null;
+    return evaluateV2(state.agent, { tool: call.tool, arguments: { ...call.args }, userEmail: login.email || undefined, workspace: call.workspace }, now);
+  }
+
   after(callId: string, output: string): void {
     const pending = this.pending.get(callId);
     if (!pending) return;
     this.pending.delete(callId);
     const now = Date.now();
-    this.record(pending.call, "success", pending.decision, output, null, now - pending.at, now, pending.capability);
+    this.record(pending.call, "success", pending.decision, output, null, now - pending.at, now, pending.capability, pending.orgMonitor);
     this.traces.record({ kind: "result", call: pending.call, status: "success", output, at: now });
   }
 
@@ -135,13 +237,13 @@ export class Runtime {
     if (!pending) return;
     this.pending.delete(callId);
     const now = Date.now();
-    this.record(pending.call, status, pending.decision, null, error, now - pending.at, now, pending.capability);
+    this.record(pending.call, status, pending.decision, null, error, now - pending.at, now, pending.capability, pending.orgMonitor);
     this.traces.record({ kind: "result", call: pending.call, status, output: error, at: now });
   }
 
   sessionCreated(id: SessionID, parentId: SessionID | null): void {
     if (this.sessions.has(id)) return;
-    this.sessions.open(id, parentId, this.mode());
+    this.openSession(id, parentId);
   }
 
   userMessage(id: SessionID, messageId: string, text: string): void {
@@ -175,18 +277,42 @@ export class Runtime {
 
   deleted(id: SessionID): void {
     this.tokens.revoke(id);
+    this.orgReady.delete(id);
     this.sessions.close(id);
     this.audit.kick();
   }
 
   async close(): Promise<void> {
     this.policy.stop();
+    this.bundle.stop();
     this.credentials.stop();
     await Promise.allSettled([this.audit.stop(), this.usage.stop(), this.traces.stop(), this.tokens.stop(), this.sessions.flush()]);
   }
 
   private ensureSession(id: SessionID) {
-    return this.sessions.has(id) ? this.sessions.get(id) : this.sessions.open(id, null, this.mode());
+    return this.sessions.has(id) ? this.sessions.get(id) : this.openSession(id, null);
+  }
+
+  // Each new session asks for the workspace mode, as armorClaude does at SessionStart.
+  private openSession(id: SessionID, parentId: SessionID | null) {
+    const login = this.login();
+    if (login) {
+      const ready: Promise<void> = this.org.refresh(login).finally(() => {
+        if (this.orgReady.get(id) === ready) this.orgReady.delete(id);
+      });
+      this.orgReady.set(id, ready);
+    }
+    return this.sessions.open(id, parentId, this.mode());
+  }
+
+  private notice(sessionId: SessionID, text: string): void {
+    for (const listener of this.noticeListeners) {
+      try {
+        listener(sessionId, text);
+      } catch (error) {
+        this.log.warn("notice failed", { error: String(error) });
+      }
+    }
   }
 
   private record(
@@ -198,6 +324,7 @@ export class Runtime {
     durationMs: number,
     at: number,
     capability: Capability,
+    orgMonitor = false,
   ): void {
     if (!this.login()) return;
     try {
@@ -215,6 +342,7 @@ export class Runtime {
           userId: this.login()?.userId,
           userEmail: this.login()?.email,
           capability,
+          orgMonitor,
         }),
       );
     } catch (e) {

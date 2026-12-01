@@ -10,10 +10,12 @@ export type ToolCall = {
   callId: string;
   tool: string;
   args: Readonly<Record<string, unknown>>;
+  workspace?: string;
 };
 
 export type DenyCode =
   | "policy_forbid"
+  | "policy_v2_block"
   | "builtin_protected"
   | "intent_plan_missing"
   | "intent_drift"
@@ -23,12 +25,35 @@ export type DenyCode =
   | "billing_blocked"
   | "own_tool_shadowed"
   | "backend_unreachable"
+  | "policy_bundle_unavailable"
+  | "login_required"
   | "internal_error";
 
+// Which policy layer decided a call. Rides in the audit row's input.armoriq_policy, the shape every
+// ArmorIQ plugin uses, because the backend's audit DTO rejects unknown top-level fields.
+export type DecidingPolicy = {
+  source: "v2" | "local" | "default" | "builtin";
+  policy_id?: string;
+  policy_name?: string;
+  policy_hash?: string;
+  rule_id?: string;
+  shadow?: { policy_id: string; policy_name: string; verdict: "allow" | "hold" | "block" }[];
+};
+
 export type Decision =
-  | { kind: "allow"; stepIndex: number | null; paramMismatch: boolean }
-  | { kind: "deny"; code: DenyCode; reason: string; ruleId: string | null }
-  | { kind: "hold"; ruleId: string | null; reason: string };
+  | { kind: "allow"; stepIndex: number | null; paramMismatch: boolean; policy?: DecidingPolicy }
+  | { kind: "deny"; code: DenyCode; reason: string; ruleId: string | null; policy?: DecidingPolicy }
+  | {
+      kind: "hold";
+      ruleId: string | null;
+      reason: string;
+      policy?: DecidingPolicy;
+      // A v2 hold that passed the plan checks: the backend can file it for approval and, once a member
+      // approves, allow the retry. Carries the plan step the call runs as if it is allowed.
+      approvable?: { stepIndex: number | null; paramMismatch: boolean };
+      // The approval request filed for this call.
+      requestId?: string;
+    };
 
 export type PlanStep = {
   action: string;
@@ -93,6 +118,10 @@ export type AuditRow = {
   duration_ms?: number;
   executed_at: string;
   capability?: Capability;
+  // Set in workspace Monitor on a call that ran although Enforce would have stopped it.
+  would_be?: "block" | "hold";
+  would_be_code?: string;
+  would_be_reason?: string;
 };
 
 export type BatchAck = {

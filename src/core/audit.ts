@@ -15,11 +15,14 @@ export type AuditInput = {
   userId?: string;
   userEmail?: string;
   capability?: Capability;
+  // The call ran because the signed-in workspace is in Monitor (Quiet or Show in chat).
+  orgMonitor?: boolean;
 };
 
 export const AGENT_ID = "opencode";
 export const CLIENT_ID = "armoropencode";
 export const CHILD_SESSION_KEY = "_opencode_session";
+export const POLICY_KEY = "armoriq_policy";
 
 const PLANLESS_CODES = new Set(["intent_drift", "intent_plan_missing"]);
 
@@ -28,7 +31,9 @@ const clip = (text: string) => redactText(text.slice(0, MAX_PARAM_CHARS * 2)).sl
 
 function denialText(decision: Decision): string | undefined {
   if (decision.kind === "deny") return clip(`${decision.code}: ${decision.reason}`);
-  if (decision.kind === "hold") return clip(`approval_required: ${decision.reason}`);
+  if (decision.kind === "hold") {
+    return clip(`approval_required: ${decision.reason}${decision.requestId ? ` (approval request ${decision.requestId})` : ""}`);
+  }
   return undefined;
 }
 
@@ -37,7 +42,8 @@ export function toAuditRow(input: AuditInput): AuditRow {
   const step = matchedStep(input);
   const params = sanitizeParams(call.args);
   // A subagent's rows carry the root session id; the child id rides along so the run stays traceable.
-  const args = session.id === root.id ? params : { ...params, [CHILD_SESSION_KEY]: session.id };
+  const args: Record<string, unknown> = session.id === root.id ? params : { ...params, [CHILD_SESSION_KEY]: session.id };
+  if (input.decision?.policy) args[POLICY_KEY] = input.decision.policy;
   const row: AuditRow = {
     session_id: root.id,
     agent_id: AGENT_ID,
@@ -65,10 +71,32 @@ function optionalFields(input: AuditInput): Partial<AuditRow> {
   if (input.userId) out.user_id = input.userId;
   if (input.userEmail) out.user_email = input.userEmail;
   if (input.status === "success") out.output = { title: input.call.tool, output: clip(input.output ?? "") };
+  else if (isV2Stop(input.decision)) out.output = v2StopOutput(input.decision);
   const error = errorText(input);
   if (error) out.error_message = error;
   if (input.durationMs !== null) out.duration_ms = input.durationMs;
   if (input.capability) out.capability = input.capability;
+  // A call that ran under workspace Monitor with a stop decision: Enforce would have stopped it. Outside
+  // Monitor a stop decision on a call that ran means it was approved, so there is no would_be.
+  const d = input.decision;
+  if (input.orgMonitor === true && d && d.kind !== "allow" && input.status !== "blocked" && input.status !== "held") {
+    out.would_be = d.kind === "hold" ? "hold" : "block";
+    out.would_be_code = d.kind === "hold" ? "approval_required" : d.code;
+    out.would_be_reason = clip(d.reason);
+  }
+  return out;
+}
+
+const isV2Stop = (decision: Decision | null): decision is Exclude<Decision, { kind: "allow" }> =>
+  (decision?.kind === "deny" && decision.code === "policy_v2_block") || (decision?.kind === "hold" && decision.policy?.source === "v2");
+
+// The backend reads matchedPolicy to attribute the block or hold, and shadow replay reads reason.
+function v2StopOutput(decision: Exclude<Decision, { kind: "allow" }>): Record<string, unknown> {
+  const policy = decision.policy;
+  const out: Record<string, unknown> = { reason: clip(decision.reason) };
+  if (policy?.policy_id && policy.policy_name) {
+    out.matchedPolicy = { policyId: policy.policy_id, name: policy.policy_name, policyVersion: policy.policy_hash ?? null };
+  }
   return out;
 }
 

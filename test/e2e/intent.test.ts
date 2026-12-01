@@ -85,7 +85,11 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
     "in-plan call is allowed and audited with the plan id; drift is blocked without one",
     async () => {
       backend.reset();
-      const { run, results } = await scenario([plan("bash"), bash, write]);
+      const declared = {
+        tool: "register_intent_plan",
+        args: { goal: "list files", steps: [{ action: "bash", arguments: { command: "ls" } }] },
+      };
+      const { run, results } = await scenario([declared, bash, write]);
 
       expect(run.exitCode).toBe(0);
       expect(resultFor(results, "bash")[0]?.content).toContain("f1.txt");
@@ -93,7 +97,10 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
 
       const mints = backend.requests().filter((r) => r.path === "/iap/sdk/token");
       expect(mints).toHaveLength(1);
-      expect(JSON.stringify(mints[0]?.body)).toContain('"bash"');
+      expect((mints[0]?.body as any).plan.steps[0]).toMatchObject({
+        tool: "bash",
+        arguments: { command: "ls" },
+      });
       expect((mints[0]?.body as any).context_id).toMatch(/^ses_[A-Za-z0-9]+$/);
       expect(routes(backend)).not.toContain("POST /iap/enforce");
       expect(routes(backend)).not.toContain("POST /iap/verify-step");
@@ -104,6 +111,29 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
       expect(byTool("bash")[0].plan_id).toBe("plan-1");
       expect(byTool("write").map((r: any) => r.status)).toEqual(["blocked"]);
       expect(byTool("write")[0].plan_id).toBeUndefined();
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "in a Quiet workspace a planless and a forbidden call both run, and the row says Block would have stopped it",
+    async () => {
+      backend.reset();
+      backend.on("GET /policies/profiles/active", { body: { version: 1, policy: null, enforcementMode: "shadow", monitorNotices: false } });
+      const noBash = { schemaVersion: "armor.policy.v1", defaults: { decision: "allow" }, statements: [{ id: "no-bash", effect: "forbid", action: { type: "tool", eq: "bash" } }] };
+      const { run, results } = await runScenario({ model, backend, plugin: DIST_PLUGIN, calls: [bash, write], orgMode: "workspace", policy: noBash });
+
+      expect(run.exitCode).toBe(0);
+      expect(resultFor(results, "bash")[0]?.content).toContain("f1.txt");
+      expect(resultFor(results, "write")[0]?.content).not.toContain("ArmorIQ");
+      expect(routes(backend)).toContain("GET /policies/profiles/active");
+      expect(routes(backend)).not.toContain("POST /iap/sdk/token");
+      expect(routes(backend)).not.toContain("POST /iap/sdk/enforce");
+      const rows = backend.requests().filter((r) => r.path === "/iap/audit/batch").flatMap((r: any) => r.body.rows);
+      expect(rows.map((r: any) => [r.tool, r.status, r.would_be ?? null, r.would_be_code ?? null])).toEqual([
+        ["bash", "success", "block", "policy_forbid"],
+        ["write", "success", null, null],
+      ]);
     },
     TIMEOUT,
   );

@@ -1,7 +1,7 @@
 // The surface a host adapter (src/hosts/<major>) drives. Hosts translate their plugin API into these
 // calls and never reach into the runtime directly, so V1 and V2 share one enforcement path.
 import { handleArmorCommand } from "./commands/armor.ts";
-import { acquireRuntime, releaseRuntime, type Runtime } from "./runtime.ts";
+import { acquireRuntime, releaseRuntime, type NoticeListener, type Runtime } from "./runtime.ts";
 import { INTENT_DIRECTIVE, noteOwnExecute, noteToolAfter, noteToolBefore, policyRead, reanchorPlan, registerPlan, revokeCurrent } from "./tools/intent.ts";
 import type { Log, SessionID, StepTokens, ToolCall } from "./types.ts";
 
@@ -39,6 +39,8 @@ export interface ArmorHost {
   event(event: HostEvent): void;
   // True once this instance's runtime opened the session: a prompt or tool call reached it here.
   hasSession(sessionId: SessionID): boolean;
+  // Show in chat: what Enforce would have done to a call that Monitor let run. Returns the unsubscribe.
+  onNotice(listener: NoticeListener): () => void;
   readonly ownTools: OwnTools;
   release(): Promise<void>;
 }
@@ -53,9 +55,12 @@ export function hostFor(rt: Runtime, log: Log, release: () => Promise<void> = as
     if (call.callId !== null) noteOwnExecute(rt, call.callId);
     return { sessionID: call.sessionId, messageID: call.messageId };
   };
+  // Sessions whose calls came through this instance: a notice is shown only by the instance that made the call.
+  const ownSessions = new Set<SessionID>();
   return {
     log,
     async toolBefore(call) {
+      ownSessions.add(call.sessionId);
       await rt.before(call);
       noteToolBefore(rt, call.tool, call.callId);
     },
@@ -82,6 +87,7 @@ export function hostFor(rt: Runtime, log: Log, release: () => Promise<void> = as
         case "session_idle":
           return rt.idle(e.sessionId);
         case "session_deleted":
+          ownSessions.delete(e.sessionId);
           return rt.deleted(e.sessionId);
         case "assistant_model":
           return rt.assistantModel(e.messageId, e.model);
@@ -96,6 +102,7 @@ export function hostFor(rt: Runtime, log: Log, release: () => Promise<void> = as
       }
     },
     hasSession: (sessionId) => rt.sessions.has(sessionId),
+    onNotice: (listener) => rt.onNotice((sessionId, text) => ownSessions.has(sessionId) && listener(sessionId, text)),
     ownTools: {
       registerIntentPlan: (call, plan, reason) => registerPlan(rt, ctx(call), plan, reason),
       reanchor: (call, updatedPlan, reason) => reanchorPlan(rt, ctx(call), updatedPlan, reason),
