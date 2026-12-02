@@ -1,7 +1,7 @@
 import { environmentFor } from "./state.ts";
 
 // Keep this package spec in step with SDK_SPEC in the curl installer.
-const SDK_SPEC = "@armoriq/sdk-dev@^0.8.17";
+const SDK_SPEC = "@armoriq/sdk@^0.8.24";
 
 export function loginCommand(backend: string): string {
   const url = new URL(backend);
