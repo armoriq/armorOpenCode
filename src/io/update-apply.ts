@@ -16,7 +16,7 @@ const STAGING_PREFIX = "plugin.staging.";
 const DISCARD_PREFIX = "plugin.discard.";
 
 // The installer verifies the same files before it calls an install finished.
-export const REQUIRED_DEPS = ["@armoriq/sdk-dev", "@opencode-ai/plugin"];
+export const REQUIRED_DEPS = ["@armoriq/sdk", "@opencode-ai/plugin"];
 const REQUIRED_FILES = ["index.ts", path.join("src", "plugin.ts")];
 
 const CLONE_TIMEOUT_MS = 120_000;

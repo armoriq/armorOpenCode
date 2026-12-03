@@ -28,7 +28,7 @@ const version = (dir: string) => (JSON.parse(readFileSync(join(dir, "package.jso
 // Local file: packages stand in for the two runtime dependencies, so staging installs them offline.
 function fakeDeps(root: string): Record<string, string> {
   const deps: Record<string, string> = {};
-  for (const name of ["@armoriq/sdk-dev", "@opencode-ai/plugin"]) {
+  for (const name of ["@armoriq/sdk", "@opencode-ai/plugin"]) {
     const dir = join(root, name.replace("/", "__"));
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "package.json"), JSON.stringify({ name, version: "1.0.0" }));
@@ -92,7 +92,7 @@ test("a release install stages the newest release tag beside itself and swaps it
   const staged = await runUpdate({ dataDir, liveDir: live, env: {}, notify: (m) => notices.push(m) });
   expect(staged).toMatchObject({ kind: "staged", staged: { kind: "release", ref: "v0.3.0", commit: released, version: "0.3.0" } });
   expect(git("-C", live, "rev-parse", "HEAD")).toBe(liveHead);
-  expect(existsSync(join(updatePaths(dataDir).staged, "node_modules", "@armoriq", "sdk-dev", "package.json"))).toBe(true);
+  expect(existsSync(join(updatePaths(dataDir).staged, "node_modules", "@armoriq", "sdk", "package.json"))).toBe(true);
 
   const swap = applyStagedUpdate({ dataDir, liveDir: live, env: {}, notify: (m) => notices.push(m) });
   expect(swap).toMatchObject({ kind: "swapped", from: "0.2.0", to: { version: "0.3.0" } });
