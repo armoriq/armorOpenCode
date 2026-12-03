@@ -6,15 +6,17 @@ To release, open a pull request that sets `version` in `package.json` and rename
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-03
+
+### Changed
+- The plugin, installer and uninstaller now use the production SDK package `@armoriq/sdk` 0.8.24 instead of `@armoriq/sdk-dev`, and the sign in command is `npx -y @armoriq/sdk@^0.8.24 login`. Every SDK call is still given the configured backend, so a staging install (`ARMORIQ_BACKEND_URL=https://staging-api.armoriq.ai` or a `backendUrl` plugin option) keeps reporting to staging. Existing logins in `~/.armoriq/credentials.json` carry over.
+
 ## [0.2.3] - 2026-11-30
 
 - Workspace v2 folder rules now cover direct file reads and shell calls that name a file path (#231).
 
 ### Added
 - Workspace Monitor. Signed in, the plugin follows the mode set on the Tools Monitor page: Quiet (the default) runs every call and records on its audit row what Block would have done (`would_be`, `would_be_code`, `would_be_reason`); Show in chat also shows a notice for each such call; Block enforces as before. In Quiet and Show in chat no intent plan is required, no approval request is filed and a backend outage blocks nothing. `ARMORIQ_ORG_MODE=enforce` forces Block on one machine. Requests send `X-ArmorIQ-Monitor-Aware: 1`.
-
-### Changed
-- The plugin, installer and uninstaller now use the production SDK package `@armoriq/sdk` 0.8.24 instead of `@armoriq/sdk-dev`, and the sign in command is `npx -y @armoriq/sdk@^0.8.24 login`. Every SDK call is still given the configured backend, so a staging install (`ARMORIQ_BACKEND_URL=https://staging-api.armoriq.ai` or a `backendUrl` plugin option) keeps reporting to staging. Existing logins in `~/.armoriq/credentials.json` carry over.
 
 ### Fixed
 - Signed in, a workspace policy bundle that could not be loaded, or that has not been confirmed recently, now blocks every non-read call until it loads. A backend that answers 403 or 404 for the bundle, or a bundle with no entry for this agent, still leaves the decision to the local policy, as in ArmorClaude and ArmorCodex. `/armor status` says when only read calls run.
