@@ -6,6 +6,11 @@ To release, open a pull request that sets `version` in `package.json` and rename
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-03
+
+### Changed
+- The plugin, installer and uninstaller now use the production SDK package `@armoriq/sdk` 0.8.24 instead of `@armoriq/sdk-dev`, and the sign in command is `npx -y @armoriq/sdk@^0.8.24 login`. Every SDK call is still given the configured backend, so a staging install (`ARMORIQ_BACKEND_URL=https://staging-api.armoriq.ai` or a `backendUrl` plugin option) keeps reporting to staging. Existing logins in `~/.armoriq/credentials.json` carry over.
+
 ## [0.2.3] - 2026-11-30
 
 - Workspace v2 folder rules now cover direct file reads and shell calls that name a file path (#231).
