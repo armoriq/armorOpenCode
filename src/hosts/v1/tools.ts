@@ -21,7 +21,7 @@ export function intentTools(host: ArmorHost): Record<string, ToolDefinition> {
         "without a registered plan those calls are blocked. To revise a registered plan, call it again with the full new plan and a reason.",
       args: {
         goal: z.string().optional().describe("One-line summary of what the plan accomplishes"),
-        steps: stepsArg.optional().describe("Ordered list of {action, description, metadata.inputs} steps (array, or JSON-stringified array)"),
+        steps: stepsArg.optional().describe("Ordered list of {action, description, arguments} steps (array, or JSON-stringified array)"),
         plan: planArg.optional().describe("Alternative: pass the whole plan as an object or JSON string"),
         reason: z.string().optional().describe("Required when revising an already registered plan: why the plan changed"),
       },

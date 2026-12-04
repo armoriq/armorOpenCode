@@ -221,11 +221,11 @@ describe.skipIf(!available)("policy parity with ArmorClaude dev", () => {
 const PLAN_ARGS = {
   goal: "fix the failing test",
   steps: [
-    { action: "Read", description: "read the test", metadata: { inputs: { filePath: "test/a.test.ts" } } },
+    { action: "Read", description: "read the test", arguments: { filePath: "test/a.test.ts" } },
     { action: "Edit", description: "fix it" },
-    { action: "Bash", description: "run tests", metadata: { inputs: { command: "bun test" } } },
-    { action: "Bash", description: "typecheck", metadata: { inputs: { command: "bunx tsc --noEmit" } } },
-    { action: "mcp__github__create_issue", description: "file follow-up", metadata: { inputs: { labels: ["bug"] } } },
+    { action: "Bash", description: "run tests", arguments: { command: "bun test" } },
+    { action: "Bash", description: "typecheck", arguments: { command: "bunx tsc --noEmit" } },
+    { action: "mcp__github__create_issue", description: "file follow-up", arguments: { labels: ["bug"] } },
   ],
 };
 
