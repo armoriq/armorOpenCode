@@ -3,6 +3,29 @@
   "version": "0.2.2",
   "type": "module",
   "description": "ArmorIQ policy and intent enforcement for OpenCode.",
+  "license": "MIT",
+  "author": {
+    "name": "ArmorIQ",
+    "email": "license@armoriq.io",
+    "url": "https://armoriq.ai"
+  },
+  "homepage": "https://github.com/armoriq/armorOpenCode#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/armoriq/armorOpenCode.git"
+  },
+  "bugs": {
+    "url": "https://github.com/armoriq/armorOpenCode/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "armoriq",
+    "security",
+    "policy",
+    "audit",
+    "ai-agents"
+  ],
   "engines": {
     "node": ">=20"
   },
@@ -30,5 +53,9 @@
     "src",
     "README.md",
     "LICENSE"
-  ]
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }
