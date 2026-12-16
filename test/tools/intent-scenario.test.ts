@@ -54,7 +54,7 @@ describe("intent scenario against a logging stub backend", () => {
     expect(reply).toStartWith("Intent revised (revision 2): 2 steps.");
     const sent = stub.requests.slice(before);
     expect(sent.map((r) => r.path)).toEqual(["/iap/sdk/token", "/iap/trust/reanchor"]);
-    expect(sent[1]!.body).toMatchObject({ planId: "plan-1", reason: "need to write the report" });
+    expect(sent[1]!.body).toMatchObject({ planId: "plan-1", reason: "need to write the report", token: { signature: "sig-1" } });
     expect(sent[1]!.body.newPlan.steps.map((s: any) => s.tool)).toEqual(["bash", "write"]);
 
     const plan = rt.sessions.get(sid("A")).plan!;
@@ -227,15 +227,40 @@ describe("intent scenario against a logging stub backend", () => {
     expect(rt.sessions.get(sid("I")).plan!.steps[0]!.tool).toBe("edit");
   });
 
-  test("trust_revoke sends the plan id and clears the plan", async () => {
+  test("trust_revoke sends the plan id with the token minted for it and clears the plan", async () => {
     const tools = intentTools(rt);
     const toolCtx = { ...ctx("H"), agent: "build", directory: "/", worktree: "/", abort: new AbortController().signal, metadata() {}, ask: async () => {} };
     const planId = rt.sessions.get(sid("H")).plan!.id;
+    const minted = `sig-${planId.slice("plan-".length)}`;
     const before = stub.requests.length;
     const reply = await tools.trust_revoke!.execute({ reason: "user said stop" } as any, toolCtx);
     expect(reply).toContain("revoked");
-    expect(stub.requests.slice(before)).toEqual([expect.objectContaining({ path: "/iap/trust/revoke", body: expect.objectContaining({ planId, reason: "user said stop" }) })]);
+    expect(stub.requests.slice(before)).toEqual([
+      expect.objectContaining({ path: "/iap/trust/revoke", body: expect.objectContaining({ planId, reason: "user said stop", token: expect.objectContaining({ signature: minted }) }) }),
+    ]);
     expect(callDecision("H", "bash")).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
+  });
+
+  test("a revision when the session no longer holds the old plan's token mints without a reanchor", async () => {
+    open("N");
+    rt.sessions.beginMessage(sid("N"), "n1");
+    expect(await registerPlan(rt, ctx("N", "n1"), planArgs("bash"), "")).toStartWith("Intent registered");
+    rt.sessions.setPlan(sid("N"), rt.sessions.get(sid("N")).plan!, null);
+    const before = stub.requests.length;
+    expect(await registerPlan(rt, ctx("N", "n1"), planArgs("bash", "write"), "need to write")).toStartWith("Intent revised (revision 2)");
+    expect(stub.paths().slice(before)).toEqual(["/iap/sdk/token"]);
+  });
+
+  test("trust_revoke without the plan's token sends nothing and keeps the plan", async () => {
+    open("M");
+    expect(await registerPlan(rt, ctx("M"), planArgs("bash"), "")).toStartWith("Intent registered");
+    const plan = rt.sessions.get(sid("M")).plan!;
+    rt.sessions.setPlan(sid("M"), plan, null);
+    const before = stub.requests.length;
+    const reply = await intentTools(rt).trust_revoke!.execute({ reason: "stop" } as any, { ...ctx("M"), callID: "c" } as any);
+    expect(reply).toStartWith("Revoke failed: this session no longer holds the plan's intent token");
+    expect(stub.requests.length).toBe(before);
+    expect(rt.sessions.get(sid("M")).plan).toBe(plan);
   });
 
   test("a revision whose mint fails does not use up one of the message's revisions", async () => {

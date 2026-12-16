@@ -15,7 +15,7 @@ const plan = (tools: string[], revision = 1): Plan => ({
   revision,
   registeredInMessage: "m1",
 });
-const active = (): Token => ({ status: "active", jwt: "jwt", expiresAt: Date.now() + 3_600_000, deniedTools: new Set(["rm"]), heldTools: new Set(["deploy"]) });
+const active = (): Token => ({ status: "active", jwt: "jwt", intent: { signature: "sig" }, expiresAt: Date.now() + 3_600_000, deniedTools: new Set(["rm"]), heldTools: new Set(["deploy"]) });
 
 describe("session store", () => {
   test("root follows parentId through nested subagents", () => {
@@ -86,6 +86,7 @@ describe("session store", () => {
     if (t?.status === "active") {
       expect(t.deniedTools.has("rm")).toBe(true);
       expect(t.heldTools.has("deploy")).toBe(true);
+      expect(t.intent).toEqual({ signature: "sig" });
     }
   });
 
