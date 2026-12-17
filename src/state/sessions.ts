@@ -304,8 +304,7 @@ function isSnapshotToken(t: unknown): t is SnapshotToken {
   return (
     x.status === "active" &&
     typeof x.jwt === "string" &&
-    !!x.intent &&
-    typeof x.intent === "object" &&
+    typeof (x.intent as { signature?: unknown } | undefined)?.signature === "string" &&
     typeof x.expiresAt === "number" &&
     Array.isArray(x.deniedTools) &&
     Array.isArray(x.heldTools)

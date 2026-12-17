@@ -90,7 +90,10 @@ describe("session store", () => {
     }
   });
 
-  test("a snapshot whose token carries no intent token is restored with the plan and no token", async () => {
+  test.each([
+    ["no intent token, as an earlier version wrote it", undefined],
+    ["an intent token with no signature", {}],
+  ])("a snapshot whose token carries %s is restored with the plan and no token", async (_name, intent) => {
     const d = dir();
     const first = createSessionStore(d, () => "enforce");
     first.open(sid("ses_old"), null, "enforce");
@@ -98,7 +101,7 @@ describe("session store", () => {
     await Bun.sleep(250);
     const file = path.join(d, "ses_old.json");
     const snap = JSON.parse(readFileSync(file, "utf8"));
-    delete snap.token.intent;
+    snap.token.intent = intent;
     writeFileSync(file, JSON.stringify(snap));
 
     const restored = createSessionStore(d, () => "enforce").open(sid("ses_old"), null, "enforce");
