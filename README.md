@@ -26,6 +26,22 @@ OpenCode 1 and OpenCode 2 read the same config and both load that one `plugin` e
 
 To uninstall, run `uninstall_armoropencode.sh` (or the installer with `--uninstall`). It removes only the plugin entry, from both the `plugin` and the OpenCode 2 `plugins` arrays, and keeps your ArmorIQ login. Add `--purge` to also delete `~/.armoriq/armoropencode`.
 
+### Install from npm
+
+The plugin is also published to npm as `@armoriq/armoropencode`. On OpenCode 2:
+
+```sh
+opencode plugin add @armoriq/armoropencode
+```
+
+On OpenCode 1, add it to the `plugin` array of `~/.config/opencode/opencode.json`:
+
+```json
+{ "plugin": ["@armoriq/armoropencode"] }
+```
+
+Then sign in with `npx -y @armoriq/sdk@^0.8.24 login --product armoropencode --backend https://api.armoriq.ai`. Until you do, the plugin runs in monitor mode. OpenCode installs npm plugins itself, so the plugin does not update itself in this install: `opencode plugin update` moves OpenCode 2 to the newest release, and a version such as `@armoriq/armoropencode@0.2.4` pins one. Use npm or the installer, not both. Running the installer replaces the npm entry with its own.
+
 ### Workspace mode
 
 Signed in, the plugin follows the mode your workspace picks under **Tool calls in the chat** on the Monitor page of ArmorIQ Tools. The plugin asks for it when a session opens and keeps the last answer in `~/.armoriq/armoropencode/org-mode.json`; until it has one, it runs Quiet.
