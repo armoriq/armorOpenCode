@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createSessionStore } from "../../src/state/sessions.ts";
@@ -88,6 +88,22 @@ describe("session store", () => {
       expect(t.heldTools.has("deploy")).toBe(true);
       expect(t.intent).toEqual({ signature: "sig" });
     }
+  });
+
+  test("a snapshot whose token carries no intent token is restored with the plan and no token", async () => {
+    const d = dir();
+    const first = createSessionStore(d, () => "enforce");
+    first.open(sid("ses_old"), null, "enforce");
+    first.setPlan(sid("ses_old"), plan(["bash"]), active());
+    await Bun.sleep(250);
+    const file = path.join(d, "ses_old.json");
+    const snap = JSON.parse(readFileSync(file, "utf8"));
+    delete snap.token.intent;
+    writeFileSync(file, JSON.stringify(snap));
+
+    const restored = createSessionStore(d, () => "enforce").open(sid("ses_old"), null, "enforce");
+    expect(restored.plan).toEqual(plan(["bash"]));
+    expect(restored.token).toBeNull();
   });
 
   test("snapshot writes are coalesced and do not block the caller", async () => {

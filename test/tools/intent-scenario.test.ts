@@ -263,6 +263,16 @@ describe("intent scenario against a logging stub backend", () => {
     expect(rt.sessions.get(sid("M")).plan).toBe(plan);
   });
 
+  test("trust_revoke that the backend refuses reports the failure and keeps the plan", async () => {
+    open("Q");
+    expect(await registerPlan(rt, ctx("Q"), planArgs("bash"), "")).toStartWith("Intent registered");
+    const plan = rt.sessions.get(sid("Q")).plan!;
+    stub.queue("/iap/trust/revoke", { status: 404, body: { message: "Plan not found" } });
+    const reply = await intentTools(rt).trust_revoke!.execute({ reason: "stop" } as any, { ...ctx("Q"), callID: "c" } as any);
+    expect(reply).toStartWith("Revoke failed:");
+    expect(rt.sessions.get(sid("Q")).plan).toBe(plan);
+  });
+
   test("a revision whose mint fails does not use up one of the message's revisions", async () => {
     open("R");
     rt.sessions.beginMessage(sid("R"), "r1");
