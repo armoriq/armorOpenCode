@@ -51,7 +51,7 @@ const root: Session = {
   parentId: null,
   mode: "enforce",
   plan: { ...parsed.plan, id: "p" },
-  token: { status: "active", jwt: "j", expiresAt: Date.now() + 3_600_000, deniedTools: new Set(), heldTools: new Set() },
+  token: { status: "active", jwt: "j", intent: {}, expiresAt: Date.now() + 3_600_000, deniedTools: new Set(), heldTools: new Set() },
   stepCursor: 0,
   revisionsThisMessage: 0,
   currentMessageId: "m",

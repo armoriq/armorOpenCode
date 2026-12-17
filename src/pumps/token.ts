@@ -1,7 +1,7 @@
 import type { CallResult } from "../io/backend-audit.ts";
 import { mintToken, revoke as revokePlan } from "../io/backend-intent.ts";
 import type { SessionStore } from "../state/sessions.ts";
-import type { Log, Login, Plan, Pump, Session, SessionID } from "../types.ts";
+import type { Log, Login, Plan, Pump, Session, SessionID, Token } from "../types.ts";
 
 export const REFRESH_BEFORE_MS = 60_000;
 const CHECK_EVERY_MS = 15_000;
@@ -56,7 +56,7 @@ export function createTokenPump(deps: {
     if (!result.ok) return failed(s.id, result.reason);
     failing.delete(s.id);
     const { planId, token } = result.value;
-    if (!sessions.has(s.id) || sessions.get(s.id).plan !== plan) return discard(auth, s.id, planId, plan.id);
+    if (!sessions.has(s.id) || sessions.get(s.id).plan !== plan) return discard(auth, s.id, planId, token, plan.id);
     if (token.status === "refused" || planId === plan.id) return sessions.setToken(s.id, token);
     const cursor = s.stepCursor;
     sessions.setPlan(s.id, { ...plan, id: planId }, token);
@@ -71,11 +71,11 @@ export function createTokenPump(deps: {
   }
 
   // The session was deleted or re-registered while the mint ran, so nothing will ever use or revoke this plan.
-  function discard(auth: Login, id: SessionID, planId: string, previousPlanId: string): void {
-    if (!planId || planId === previousPlanId) return;
+  function discard(auth: Login, id: SessionID, planId: string, token: Token, previousPlanId: string): void {
+    if (!planId || planId === previousPlanId || token.status !== "active") return;
     const reason = sessions.has(id) ? "plan replaced during token refresh" : "opencode session deleted";
     track(
-      revokePlan(auth, planId, reason).then((r) => {
+      revokePlan(auth, planId, token.intent, reason).then((r) => {
         if (!r.ok) log.warn("intent token revoke failed", { sessionID: id, planId, reason: r.reason });
       }),
     );
@@ -107,8 +107,9 @@ export function createTokenPump(deps: {
       const auth = login();
       if (!auth || s.parentId !== null || !s.plan?.id || s.token?.status !== "active") return;
       const planId = s.plan.id;
+      const intent = s.token.intent;
       track(
-        revokePlan(auth, planId, "opencode session deleted").then((r) => {
+        revokePlan(auth, planId, intent, "opencode session deleted").then((r) => {
           if (!r.ok) log.warn("intent token revoke failed", { sessionID: id, planId, reason: r.reason });
         }),
       );

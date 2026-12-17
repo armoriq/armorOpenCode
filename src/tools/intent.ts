@@ -47,6 +47,7 @@ export async function registerPlan(rt: Runtime, ctx: PlanContext, raw: unknown, 
   const session = sessionFor(rt, id);
   const st = stateFor(rt);
   const previous = session.plan;
+  const previousToken = session.token;
   // A plan recorded while logged out was never minted, so replacing it is a first registration.
   const revising = previous !== null && previous.id !== "" ? previous : null;
   const refusal = registrationRefusal(rt, session, revising, reason);
@@ -64,7 +65,7 @@ export async function registerPlan(rt: Runtime, ctx: PlanContext, raw: unknown, 
   }
   st.registering.add(id);
   try {
-    return await mintPlan(rt, login, session, parsed.plan, previous, revising, reason);
+    return await mintPlan(rt, login, session, parsed.plan, previous, revising, previousToken, reason);
   } finally {
     st.registering.delete(id);
   }
@@ -101,6 +102,7 @@ async function mintPlan(
   draft: Omit<Plan, "id">,
   previous: Plan | null,
   revising: Plan | null,
+  previousToken: Token | null,
   reason: string,
 ): Promise<string> {
   const minted = await mintToken(login, draft, session.id);
@@ -121,21 +123,23 @@ async function mintPlan(
   rt.sessions.setPlan(session.id, plan, token);
   if (revising) {
     rt.sessions.noteRevision(session.id);
-    await recordRevision(rt, session, revising, plan, reason);
+    await recordRevision(rt, session, revising, previousToken, plan, reason);
   }
   return describeRegistered(plan, token, revising !== null);
 }
 
-async function recordRevision(rt: Runtime, session: Session, previous: Plan, plan: Plan, reason: string): Promise<void> {
+async function recordRevision(rt: Runtime, session: Session, previous: Plan, previousToken: Token | null, plan: Plan, reason: string): Promise<void> {
   const login = rt.login();
   if (!login) return;
   let trustId: string | null = null;
-  if (previous.id) {
+  if (previous.id && previousToken?.status === "active") {
     const { id: _id, ...unminted } = plan;
-    const r = await reanchor(login, previous.id, unminted, reason);
+    const r = await reanchor(login, previous.id, previousToken.intent, unminted, reason);
     rt.posture.report(r);
     if (r.ok) trustId = r.value.trustId;
     else rt.log.warn("reanchor failed", { sessionID: session.id, reason: r.reason });
+  } else if (previous.id) {
+    rt.log.warn("reanchor skipped: the session holds no intent token for the previous plan", { sessionID: session.id, planId: previous.id });
   }
   const row: AuditRow = {
     plan_id: plan.id || undefined,
@@ -176,7 +180,11 @@ export async function revokeCurrent(rt: Runtime, id: SessionID, reason: string):
   if (!reason.trim()) return 'Revoke rejected: pass a "reason".';
   const login = rt.login();
   if (login && session.plan.id) {
-    const r = await revoke(login, session.plan.id, reason);
+    const token = session.token;
+    if (token?.status !== "active") {
+      return "Revoke failed: this session no longer holds the plan's intent token, so ArmorIQ cannot revoke it. The plan is still registered; register a new plan to replace it.";
+    }
+    const r = await revoke(login, session.plan.id, token.intent, reason);
     rt.posture.report(r);
     if (!r.ok) return `Revoke failed: ${r.reason}. The plan is still registered.`;
   }

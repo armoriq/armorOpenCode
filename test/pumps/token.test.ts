@@ -29,7 +29,7 @@ async function until(check: () => boolean, ms = 3000): Promise<void> {
 function setup(expiresInMs: number, now?: () => number) {
   const sessions = createSessionStore(mkdtempSync(path.join(tmpdir(), "aoc-tok-")), () => "enforce");
   sessions.open(sid("s"), null, "enforce");
-  sessions.setPlan(sid("s"), plan, { status: "active", jwt: "old", expiresAt: Date.now() + expiresInMs, deniedTools: new Set(), heldTools: new Set() });
+  sessions.setPlan(sid("s"), plan, { status: "active", jwt: "old", intent: { signature: "sig-old", plan_hash: "h" }, expiresAt: Date.now() + expiresInMs, deniedTools: new Set(), heldTools: new Set() });
   sessions.advance(sid("s"), 0);
   const pump = createTokenPump({ sessions, login: () => stub.login(), log, now });
   return { sessions, pump };
@@ -101,9 +101,11 @@ describe("token pump", () => {
     await Bun.sleep(50);
     sessions.close(sid("s"));
     await until(() => stub.paths().slice(before).includes("/iap/trust/revoke"));
-    const minted = stub.requests.slice(before).filter((r) => r.path === "/iap/trust/revoke").map((r) => r.body.planId);
-    expect(minted).toHaveLength(1);
-    expect(minted[0]).toMatch(/^plan-\d+$/);
+    const revoked = stub.requests.slice(before).filter((r) => r.path === "/iap/trust/revoke").map((r) => [r.body.planId, r.body.token?.signature]);
+    expect(revoked).toHaveLength(1);
+    const [planId, signature] = revoked[0]!;
+    expect(planId).toMatch(/^plan-\d+$/);
+    expect(signature).toBe(`sig-${planId.slice("plan-".length)}`);
     await settle(pump);
   });
 
@@ -115,14 +117,22 @@ describe("token pump", () => {
     expect(!result.ok && result.reason).toContain("plan_id");
   });
 
-  test("revoke on session close sends the plan id", async () => {
+  test("a token response without a signed token is a failed mint", async () => {
+    stub.queue("/iap/sdk/token", { body: { success: true, plan_id: "plan-x", plan_hash: "h", policy_validation: {} } });
+    const { id: _id, ...unminted } = plan;
+    const result = await mintToken(stub.login(), unminted, sid("s"));
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.reason).toContain("no signed token");
+  });
+
+  test("revoke on session close sends the plan id and the token minted for it", async () => {
     const { sessions, pump } = setup(3_600_000);
     const before = stub.requests.length;
     pump.revoke("s");
     sessions.close(sid("s"));
     await settle(pump);
     expect(stub.requests.slice(before)).toEqual([
-      expect.objectContaining({ path: "/iap/trust/revoke", body: expect.objectContaining({ planId: "plan-old", reason: "opencode session deleted", cascade: true }) }),
+      expect.objectContaining({ path: "/iap/trust/revoke", body: expect.objectContaining({ planId: "plan-old", reason: "opencode session deleted", cascade: true, token: { signature: "sig-old", plan_hash: "h" } }) }),
     ]);
   });
 

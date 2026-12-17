@@ -15,7 +15,7 @@ Revision 2 folds in a code fact-check, a hostile design review, and a side-by-si
 | Data | Endpoint | Client |
 |---|---|---|
 | Intent token | `POST /iap/sdk/token`. Returns 401 for a revoked key and 402 for no subscription or over quota. The token carries `policy_validation` with `denied_tools` and `held_tools`. | SDK `capturePlan` + `getIntentToken` |
-| Plan lifecycle | `POST /iap/trust/reanchor`, `POST /iap/trust/revoke` | SDK, as ArmorClaude does |
+| Plan lifecycle | `POST /iap/trust/reanchor`, `POST /iap/trust/revoke`. Both bodies carry `token`, the signed token the mint returned for that plan. | SDK HTTP client (the SDK's `reanchor()` sends no token) |
 | Audit rows | `POST /iap/audit/batch` `{rows}`, at most 200 rows. Always 200, with `{written, orphan, failures: [{index, error}]}`. An invalid row is a `failures` entry, not a 400. | Plain fetch, as both reference plugins do |
 | Traces | `GET /observability/policy/lease`, then OTLP `POST /v1/traces` | SDK `ArmorIQTelemetryRuntime` |
 | Token usage | `POST /dashboard/token-usage/stream` and `/batch`, `PUT /dashboard/token-usage/runs/:id`. `/batch` answers 409 when the stream generation changed. | SDK `initializeUsageStream`, `recordTokenUsageBatch`, `reportUsageRun` |

@@ -1,4 +1,4 @@
-import type { Login, Plan, SessionID, Token } from "../types.ts";
+import type { IntentToken, Login, Plan, SessionID, Token } from "../types.ts";
 import type { CallResult } from "./backend-audit.ts";
 import { CLIENT } from "./credentials.ts";
 
@@ -34,12 +34,17 @@ export async function mintToken(login: Login, plan: Omit<Plan, "id">, sessionId:
     const expiresAtSec = Number(token.expiresAt);
     if (!token.planId) throw new Error("token response has no plan_id");
     if (!Number.isFinite(expiresAtSec)) throw new Error(`token response has an invalid expires_at: ${String(token.expiresAt)}`);
+    const intent = token.rawToken?.token;
+    if (!intent || typeof intent !== "object" || typeof (intent as { signature?: unknown }).signature !== "string") {
+      throw new Error("token response has no signed token");
+    }
     return {
       planId: token.planId,
       token: {
         status: "active",
         // No check reads jwt; it is kept with the token, and the signature stands in when the backend sends no jwt_token.
         jwt: token.jwtToken || token.signature,
+        intent: intent as Record<string, unknown>,
         expiresAt: Math.round(expiresAtSec * 1000),
         deniedTools: new Set(backendChecked ? stringList(validation.denied_tools) : []),
         heldTools: new Set(backendChecked ? stringList(validation.held_tools) : []),
@@ -52,21 +57,23 @@ export async function mintToken(login: Login, plan: Omit<Plan, "id">, sessionId:
   });
 }
 
+// The SDK's reanchor() sends no token, so both trust calls post their body themselves.
 export async function reanchor(
   login: Login,
   planId: string,
+  intent: IntentToken,
   newPlan: Omit<Plan, "id">,
   reason: string,
 ): Promise<CallResult<{ trustId: string | null }>> {
   return withRetry(login, async (client) => {
-    const result = await client.reanchor(minimalToken(planId), toSdkPlan(newPlan), reason, { planId });
+    const result = await postTrust(client, "reanchor", { token: intent, newPlan: toSdkPlan(newPlan), reason, planId });
     return { trustId: typeof result?.trustId === "string" ? result.trustId : null };
   });
 }
 
-export async function revoke(login: Login, planId: string, reason: string): Promise<CallResult<void>> {
+export async function revoke(login: Login, planId: string, intent: IntentToken, reason: string): Promise<CallResult<void>> {
   return withRetry(login, async (client) => {
-    await client.revoke(minimalToken(planId), reason, { planId, cascade: true });
+    await postTrust(client, "revoke", { token: intent, reason, planId, cascade: true });
   });
 }
 
@@ -84,21 +91,10 @@ export function toSdkPlan(plan: Omit<Plan, "id">): Record<string, unknown> {
   };
 }
 
-// The SDK reads only planId and rawToken from the token on these routes; the backend resolves the rest from planId.
-function minimalToken(planId: string) {
-  return {
-    tokenId: planId,
-    planHash: "",
-    planId,
-    signature: planId,
-    issuedAt: 0,
-    expiresAt: 0,
-    policy: {},
-    compositeIdentity: "",
-    stepProofs: [],
-    totalSteps: 0,
-    rawToken: undefined as unknown as Record<string, unknown>,
-  };
+async function postTrust(client: Client, route: "reanchor" | "revoke", body: Record<string, unknown>): Promise<{ trustId?: unknown } | undefined> {
+  const { httpClient, backendEndpoint } = client._sessionInternals();
+  const response = await httpClient.post(`${backendEndpoint}/iap/trust/${route}`, body);
+  return response.data;
 }
 
 async function withRetry<T>(
