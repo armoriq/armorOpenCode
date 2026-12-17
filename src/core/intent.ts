@@ -74,7 +74,7 @@ export function parsePlan(raw: unknown, revision: number, messageId: string): Pa
   if (!isPlainObject(args)) return { ok: false, error: "plan must be an object with goal and steps" };
   if (typeof args.goal !== "string" || !args.goal.trim()) return { ok: false, error: "goal: a one-line summary is required" };
   if (!Array.isArray(args.steps) || args.steps.length === 0) {
-    return { ok: false, error: "steps: a non-empty array of {action, description?, metadata?: {inputs?}} is required" };
+    return { ok: false, error: "steps: a non-empty array of {action, description?, arguments?} is required" };
   }
   const steps: PlanStep[] = [];
   for (const [idx, entry] of args.steps.entries()) {
@@ -88,8 +88,12 @@ export function parsePlan(raw: unknown, revision: number, messageId: string): Pa
     if (inputs !== undefined && !isPlainObject(inputs)) {
       return { ok: false, error: `steps[${idx}].metadata.inputs must be an object` };
     }
+    if (entry.arguments !== undefined && !isPlainObject(entry.arguments)) {
+      return { ok: false, error: `steps[${idx}].arguments must be an object` };
+    }
+    const params = entry.arguments ?? inputs;
     const tool = planToolName(typeof entry.tool === "string" && entry.tool.trim() ? entry.tool : action);
-    steps.push(inputs === undefined ? { action, tool } : { action, tool, params: inputs });
+    steps.push(params === undefined ? { action, tool } : { action, tool, params });
   }
   const hash = createHash("sha256")
     .update(JSON.stringify({ goal: args.goal, steps: steps.map(stepHashShape) }))
