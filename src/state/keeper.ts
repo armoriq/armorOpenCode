@@ -48,12 +48,13 @@ export function toSdkPlan(plan: Omit<Plan, "id">): Record<string, unknown> {
   };
 }
 
-export function tokenOf(token: IntentToken): ActiveToken {
+export function tokenOf(token: IntentToken, loginTag: string): ActiveToken {
   return {
     status: "active",
     jwt: token.jwtToken,
     expiresAt: Math.round(token.expiresAt * 1000),
     deniedTools: new Set(token.planCheck?.validated ? token.planCheck.deniedTools : []),
+    loginTag,
   };
 }
 
@@ -68,6 +69,7 @@ export function createKeeper(deps: {
   login: () => Login | null;
   posture: LoginPosture;
   log: Log;
+  savedLogins?: () => Login[];
   clock?: () => number;
   tickMs?: number;
   registerWaitMs?: number;
@@ -132,17 +134,35 @@ export function createKeeper(deps: {
     if (previous && readyEdge(previous)?.loginTag !== edge.loginTag) {
       mintedBy.delete(sessionId);
       void track(revokeWith(previous, sessionId, "the ArmorIQ login changed"));
+    } else if (!previous) {
+      revokeRestored(edge, sessionId);
     }
     const state = record?.state;
     const ours = planHashIn(state) === plan.hash;
     if (ours && state?.kind === "active") {
       mintedBy.set(sessionId, login);
-      sessions.mirror(sessionId, state.token.planId, tokenOf(state.token));
+      sessions.mirror(sessionId, state.token.planId, tokenOf(state.token, edge.loginTag));
     } else if (ours && (state?.kind === "pending" || state?.kind === "pending_reanchor")) {
       sessions.mirror(sessionId, plan.id, { status: "pending" });
     } else {
       sessions.mirror(sessionId, "", null);
     }
+  }
+
+  function revokeRestored(edge: ReadyEdge, sessionId: SessionID): void {
+    const token = sessions.get(sessionId).token;
+    const tag = token?.status === "active" ? token.loginTag : undefined;
+    if (!tag || tag === edge.loginTag) return;
+    const owner = deps.savedLogins?.().find((l) => readyEdge(l)?.loginTag === tag);
+    if (!owner) {
+      log.warn("an intent token of an earlier ArmorIQ login could not be revoked; that login's key is no longer saved", { sessionID: sessionId });
+      return;
+    }
+    void track(
+      revokeWith(owner, sessionId, "the ArmorIQ login changed").then((r) => {
+        if (!r.ok) log.warn("intent token revoke failed", { sessionID: sessionId, reason: r.reason });
+      }),
+    );
   }
 
   async function flushActivity(store: KeeperStore): Promise<void> {
@@ -280,7 +300,7 @@ export function createKeeper(deps: {
         const current = planHashIn(state) === plan.hash;
         if (current && state?.kind === "active") {
           adopt(login, edge, sessionId, record);
-          return { kind: "active", token: tokenOf(state.token) };
+          return { kind: "active", token: tokenOf(state.token, edge.loginTag) };
         }
         if (current && state?.kind === "too_large") return { kind: "too_large", kept: await keep() };
         if (current && (state?.kind === "pending" || state?.kind === "pending_reanchor") && (state.attempts > 0 || record?.billing === "degraded")) {

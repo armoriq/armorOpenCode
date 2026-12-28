@@ -20,7 +20,7 @@ import { createPosture, type LoginPosture } from "./state/posture.ts";
 import { createSessionStore, type SessionStore } from "./state/sessions.ts";
 import { OWN_TOOL_NAMES } from "./tools/intent.ts";
 import type { HoldAnswer } from "@armoriq/sdk-next/plugin";
-import type { AuditStatus, Decision, Log, Login, Mode, SessionID, StepTokens, ToolCall } from "./types.ts";
+import type { AuditStatus, Decision, Log, Login, Mode, Session, SessionID, StepTokens, ToolCall } from "./types.ts";
 
 export const ARMORIQ_DIR = process.env.ARMORIQ_HOME ?? path.join(homedir(), ".armoriq");
 export const DATA_DIR = path.join(ARMORIQ_DIR, "armoropencode");
@@ -99,7 +99,7 @@ export class Runtime {
   private readonly builtin: BuiltinContext;
 
   constructor(readonly log: Log, backend?: string) {
-    this.credentials = createCredentials(log, { backend });
+    this.credentials = createCredentials(log, { backend, onChange: () => this.keeper.kick() });
     this.posture = createPosture({
       dataDir: DATA_DIR,
       log,
@@ -115,7 +115,7 @@ export class Runtime {
     this.audit = createAuditPump({ dataDir: DATA_DIR, login, savedLogins, log, report: (login, outcome) => this.posture.note(login, outcome) });
     this.usage = createUsagePump({ dataDir: DATA_DIR, login, log, report: (login, outcome) => this.posture.note(login, outcome) });
     this.traces = createTracePump({ login, log });
-    this.keeper = createKeeper({ dataDir: DATA_DIR, sessions: this.sessions, login, posture: this.posture, log });
+    this.keeper = createKeeper({ dataDir: DATA_DIR, sessions: this.sessions, login, posture: this.posture, log, savedLogins });
     this.builtin = { armoriqDir: ARMORIQ_DIR, ownTools: new Set(OWN_TOOL_NAMES), shadowedTools: this.shadowedTools };
     for (const pump of [this.audit, this.usage, this.traces, this.keeper]) pump.start();
   }
@@ -163,7 +163,7 @@ export class Runtime {
         v2,
         policy: this.policy.current(),
         session,
-        root: this.sessions.root(call.sessionId),
+        root: this.liveRoot(call.sessionId, login),
         call,
         now,
         builtin: this.builtin,
@@ -310,6 +310,12 @@ export class Runtime {
     this.bundle.stop();
     this.credentials.stop();
     await Promise.allSettled([this.audit.stop(), this.usage.stop(), this.traces.stop(), this.keeper.stop(), this.sessions.flush()]);
+  }
+
+  private liveRoot(id: SessionID, login: Login | null): Session {
+    const root = this.sessions.root(id);
+    const tag = root.token?.status === "active" ? root.token.loginTag : undefined;
+    return tag === undefined || tag === readyEdge(login)?.loginTag ? root : { ...root, token: null };
   }
 
   private ensureSession(id: SessionID) {

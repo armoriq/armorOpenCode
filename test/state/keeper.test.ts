@@ -1,12 +1,12 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startStandIn, type StandIn } from "@armoriq/sdk-next/plugin/testing";
 import { readyEdge } from "../../src/io/edge.ts";
 import { createKeeper, type Keeper } from "../../src/state/keeper.ts";
 import { createPosture } from "../../src/state/posture.ts";
 import { createSessionStore } from "../../src/state/sessions.ts";
-import type { Plan, SessionID } from "../../src/types.ts";
+import type { Login, Plan, SessionID } from "../../src/types.ts";
 import { login, memoryLog, scratch, until } from "../io/helpers/stub.ts";
 
 let standIn: StandIn | undefined;
@@ -222,5 +222,127 @@ describe("token keeper", () => {
     const file = join(dataDir, "keeper", readyEdge(me)!.loginTag, "sessions", "s1.json");
     await until(() => routed("revoke").length === 1 && !existsSync(file));
     expect((routed("revoke")[0]!.body as { reason?: unknown }).reason).toBe("opencode session deleted");
+  });
+});
+
+describe("token keeper across a login change", () => {
+  const keyOf = (q: { headers: Record<string, unknown> }) => q.headers["x-api-key"];
+  const recordState = (dataDir: string, who: Login) => {
+    const file = join(dataDir, "keeper", readyEdge(who)!.loginTag, "sessions", "s1.json");
+    return existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as { record: { state: { kind: string } } }).record.state.kind : "absent";
+  };
+
+  async function twoLogins(sessionsDir = scratch("aoc-sessions-"), dataDir = scratch("aoc-keeper-")) {
+    standIn ??= await startStandIn();
+    process.env.ARMORIQ_PROXY_URL = standIn.url;
+    process.env.ARMORIQ_CSRG_URL = standIn.url;
+    standIn.answer("mint", (req) => ({ status: 200, body: mintBody((req.body as { plan_hash?: unknown }).plan_hash) }));
+    standIn.answer("revoke", () => ({ status: 200, body: { trustId: "trust-r", delta: "d" } }));
+    const a = login(standIn.url, "ak_live_A");
+    const b = login(standIn.url, "ak_live_B");
+    let current: Login = a;
+    const { log, lines } = memoryLog();
+    const sessions = createSessionStore(sessionsDir, () => "enforce");
+    const posture = createPosture({ dataDir, log });
+    const make = (saved: Login[] = []) => {
+      const keeper = createKeeper({ dataDir, sessions, login: () => current, posture, log, savedLogins: () => saved, tickMs: 3_600_000, registerWaitMs: 2_000 });
+      keepers.push(keeper);
+      keeper.start();
+      return keeper;
+    };
+    return { a, b, sessions, dataDir, sessionsDir, lines, make, switchTo: (l: Login) => void (current = l) };
+  }
+
+  test("a kick after switching logins revokes the old token with the old key, and the next plan mints with the new key", async () => {
+    minted = 0;
+    const { a, b, sessions, dataDir, make, switchTo } = await twoLogins();
+    const keeper = make();
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(S1, p, { status: "pending" });
+    expect((await keeper.register(a, S1, p)).kind).toBe("active");
+    expect(sessions.get(S1).token).toMatchObject({ status: "active", jwt: "jwt-1", loginTag: readyEdge(a)!.loginTag });
+    switchTo(b);
+    keeper.kick();
+    await until(() => routed("revoke").length === 1 && recordState(dataDir, a) === "revoked");
+    expect(routed("revoke").map((q) => [keyOf(q), (q.body as { token?: unknown }).token])).toEqual([["ak_live_A", "jwt-1"]]);
+    expect(sessions.get(S1).token).toBeNull();
+    sessions.setPlan(S1, p, { status: "pending" });
+    expect((await keeper.register(b, S1, p)).kind).toBe("active");
+    expect(routed("mint").map(keyOf)).toEqual(["ak_live_A", "ak_live_B"]);
+    expect(routed("revoke")).toHaveLength(1);
+  });
+
+  test("a session that ends after switching logins revokes its token with the key that minted it", async () => {
+    minted = 0;
+    const { a, b, sessions, make, switchTo } = await twoLogins();
+    const keeper = make();
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(S1, p, { status: "pending" });
+    expect((await keeper.register(a, S1, p)).kind).toBe("active");
+    switchTo(b);
+    keeper.ended(S1);
+    await until(() => routed("revoke").length === 1);
+    expect(routed("revoke").map((q) => [keyOf(q), (q.body as { token?: unknown }).token])).toEqual([["ak_live_A", "jwt-1"]]);
+  });
+
+  test("after a restart under another login, a restored token is revoked with its saved key", async () => {
+    minted = 0;
+    const first = await twoLogins();
+    const k1 = first.make();
+    first.sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    first.sessions.setPlan(S1, p, { status: "pending" });
+    expect((await k1.register(first.a, S1, p)).kind).toBe("active");
+    await first.sessions.flush();
+    await k1.stop();
+
+    const second = await twoLogins(first.sessionsDir, first.dataDir);
+    second.switchTo(second.b);
+    second.sessions.open(S1, null, "enforce");
+    expect(second.sessions.get(S1).token).toMatchObject({ status: "active", jwt: "jwt-1", loginTag: readyEdge(first.a)!.loginTag });
+    second.make([second.b, second.a]);
+    await until(() => routed("revoke").length === 1 && recordState(first.dataDir, first.a) === "revoked");
+    expect(routed("revoke").map((q) => [keyOf(q), (q.body as { token?: unknown }).token])).toEqual([["ak_live_A", "jwt-1"]]);
+    expect(second.sessions.get(S1).token).toBeNull();
+  });
+
+  test("starting under one saved login leaves the live tokens of another saved login alone", async () => {
+    minted = 0;
+    const first = await twoLogins();
+    const k1 = first.make([first.a, first.b]);
+    first.sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    first.sessions.setPlan(S1, p, { status: "pending" });
+    expect((await k1.register(first.a, S1, p)).kind).toBe("active");
+
+    const second = await twoLogins(scratch("aoc-sessions-"), first.dataDir);
+    second.switchTo(second.b);
+    second.make([second.a, second.b]);
+    await Bun.sleep(300);
+    expect(routed("revoke")).toHaveLength(0);
+    expect(recordState(first.dataDir, first.a)).toBe("active");
+    expect(first.sessions.get(S1).token).toMatchObject({ status: "active", jwt: "jwt-1", loginTag: readyEdge(first.a)!.loginTag });
+  });
+
+  test("after a restart under another login, a restored token whose key is gone is logged as not revoked", async () => {
+    minted = 0;
+    const first = await twoLogins();
+    const k1 = first.make();
+    first.sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    first.sessions.setPlan(S1, p, { status: "pending" });
+    expect((await k1.register(first.a, S1, p)).kind).toBe("active");
+    await first.sessions.flush();
+    await k1.stop();
+
+    const second = await twoLogins(first.sessionsDir, first.dataDir);
+    second.switchTo(second.b);
+    second.sessions.open(S1, null, "enforce");
+    second.make([second.b]);
+    await until(() => second.lines.some((l) => l.message.includes("could not be revoked")));
+    expect(routed("revoke")).toHaveLength(0);
+    expect(second.sessions.get(S1).token).toBeNull();
   });
 });

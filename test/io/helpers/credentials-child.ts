@@ -4,15 +4,17 @@ import { saveLoginProfile } from "@armoriq/sdk/dist/credentials.js";
 import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { createCredentials } from "../../../src/io/credentials.ts";
+import { createCredentials, savedLogins } from "../../../src/io/credentials.ts";
 
 const mode = process.argv[2];
 const quiet = { info() {}, warn() {}, error() {} };
-if (process.argv[3]) saveLoginProfile(JSON.parse(process.argv[3]));
+for (const saved of process.argv.slice(3)) saveLoginProfile(JSON.parse(saved));
+let changes = 0;
 const creds = createCredentials(quiet, {
   dataDir: process.env.TEST_DATA_DIR,
   backend: process.env.TEST_CONFIGURED_BACKEND,
   pollMs: Number(process.env.TEST_POLL_MS) || undefined,
+  onChange: () => void (changes += 1),
 });
 const out: unknown[] = [creds.current()];
 
@@ -34,7 +36,9 @@ const loggedIn = async () => {
 if (mode === "watch") {
   login();
   await loggedIn();
+  out.push(changes);
 }
+if (mode === "saved") out.push(savedLogins().map((l) => [l.backend, l.apiKey]));
 if (mode === "rewatch") {
   const dir = join(homedir(), ".armoriq");
   rmSync(dir, { recursive: true, force: true });

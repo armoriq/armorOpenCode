@@ -80,7 +80,7 @@ export function savedLogins(env: Env = process.env): Login[] {
 // SDK loadLoginContext + ~/.armoriq/device-id, read at setup and on file change; current() never touches disk.
 export function createCredentials(
   log: Log,
-  opts: { env?: Env; dataDir?: string; backend?: string; pollMs?: number } = {},
+  opts: { env?: Env; dataDir?: string; backend?: string; pollMs?: number; onChange?: () => void } = {},
 ): Credentials {
   const env = opts.env ?? process.env;
   const dataDir = opts.dataDir ?? join(env.ARMORIQ_HOME ?? join(homedir(), ".armoriq"), PRODUCT);
@@ -104,8 +104,10 @@ export function createCredentials(
     clearTimeout(debounce);
     debounce = setTimeout(() => {
       const next = load();
-      if (next?.apiKey !== login?.apiKey || next?.userId !== login?.userId) log.info("credentials changed", { loggedIn: next !== null });
+      const changed = next?.apiKey !== login?.apiKey || next?.userId !== login?.userId;
+      if (changed) log.info("credentials changed", { loggedIn: next !== null });
       login = next;
+      if (changed) opts.onChange?.();
     }, RELOAD_DEBOUNCE_MS);
     debounce.unref?.();
   }
