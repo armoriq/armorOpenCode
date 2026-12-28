@@ -1,4 +1,4 @@
-import type { Posture as SdkPosture } from "@armoriq/sdk-next/plugin";
+import type { Posture as SdkPosture } from "@armoriq/sdk/plugin";
 import { plugin, readyEdge } from "../io/edge.ts";
 import type { Log, Login } from "../types.ts";
 import { statSync } from "node:fs";

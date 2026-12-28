@@ -1,5 +1,5 @@
 import { evaluate, VERDICT_RANK, type CallInput, type Evaluation, type PolicyDocument, type Verdict } from "@armoriq/policy-ir";
-import type { BundleAgent } from "@armoriq/sdk-next/plugin";
+import type { BundleAgent } from "@armoriq/sdk/plugin";
 import { policyFileFacts } from "./policy-files.ts";
 import { mcpToolName, sanitizeMcpPart } from "./tools.ts";
 

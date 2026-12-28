@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { startStandIn, type StandIn } from "@armoriq/sdk-next/plugin/testing";
+import { startStandIn, type StandIn } from "@armoriq/sdk/plugin/testing";
 import { readyEdge } from "../../src/io/edge.ts";
 import { createKeeper, type Keeper } from "../../src/state/keeper.ts";
 import { createPosture } from "../../src/state/posture.ts";

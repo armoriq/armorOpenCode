@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { startStandIn, type StandIn } from "@armoriq/sdk-next/plugin/testing";
+import { startStandIn, type StandIn } from "@armoriq/sdk/plugin/testing";
 import type { ToolContext } from "@opencode-ai/plugin";
 import { hostFor } from "../../src/host.ts";
 import { intentTools } from "../../src/hosts/v1/tools.ts";

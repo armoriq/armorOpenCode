@@ -19,7 +19,7 @@ import { createPolicySource, type PolicySource } from "./state/policy-source.ts"
 import { createPosture, type LoginPosture } from "./state/posture.ts";
 import { createSessionStore, type SessionStore } from "./state/sessions.ts";
 import { OWN_TOOL_NAMES } from "./tools/intent.ts";
-import type { HoldAnswer } from "@armoriq/sdk-next/plugin";
+import type { HoldAnswer } from "@armoriq/sdk/plugin";
 import type { AuditStatus, Decision, Log, Login, Mode, Session, SessionID, StepTokens, ToolCall } from "./types.ts";
 
 export const ARMORIQ_DIR = process.env.ARMORIQ_HOME ?? path.join(homedir(), ".armoriq");

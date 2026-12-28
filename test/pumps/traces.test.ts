@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { startStandIn, type StandIn } from "@armoriq/sdk-next/plugin/testing";
+import { startStandIn, type StandIn } from "@armoriq/sdk/plugin/testing";
 import { createTracePump, type TracePump } from "../../src/pumps/traces.ts";
 import type { Log, Login, SessionID, ToolCall, TurnEvent } from "../../src/types.ts";
 import pkg from "../../package.json" with { type: "json" };

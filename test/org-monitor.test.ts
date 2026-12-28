@@ -2,7 +2,7 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { startStandIn } from "@armoriq/sdk-next/plugin/testing";
+import { startStandIn } from "@armoriq/sdk/plugin/testing";
 import { hostFor, type ArmorHost } from "../src/host.ts";
 import { GuardDenied, Runtime } from "../src/runtime.ts";
 import { createOrgMode, type OrgMode } from "../src/state/org-mode.ts";

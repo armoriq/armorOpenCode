@@ -1,5 +1,5 @@
-import type { IntentToken } from "@armoriq/sdk-next";
-import type { SessionRecord, SessionTokenState } from "@armoriq/sdk-next/plugin";
+import type { IntentToken } from "@armoriq/sdk";
+import type { SessionRecord, SessionTokenState } from "@armoriq/sdk/plugin";
 import { plugin, readyEdge, type ReadyEdge } from "../io/edge.ts";
 import type { ActiveToken, Log, Login, Plan, Pump, SessionID } from "../types.ts";
 import { createKeeperStore, type KeeperStore } from "./keeper-store.ts";

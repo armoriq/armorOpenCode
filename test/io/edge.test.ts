@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 const root = path.resolve(import.meta.dir, "../..");
-const SDK_PLUGIN = "@armoriq/sdk-next/plugin";
+const SDK_PLUGIN = "@armoriq/sdk/plugin";
 
 test("loading the plugin entry loads the SDK plugin module, so no hook pays for it", async () => {
   const home = mkdtempSync(path.join(tmpdir(), "aoc-edge-"));
