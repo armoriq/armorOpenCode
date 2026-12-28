@@ -129,11 +129,6 @@ export type AuditRow = {
   would_be_reason?: string;
 };
 
-export type BatchAck = {
-  written: number;
-  failures: readonly { index: number; error: string }[];
-};
-
 export type Login = {
   backend: string;
   apiKey: string;
