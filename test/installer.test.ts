@@ -333,6 +333,18 @@ describe("install_armoropencode.sh", () => {
     expect(JSON.parse(readFileSync(configPath(), "utf8")).plugin).toEqual([[spec(), { backendUrl: backend, mode: "monitor" }]]);
   });
 
+  test("a stable re-run over a staging install says it moved to production and how to stay on staging, without asking", async () => {
+    withOpencode();
+    expect((await run(INSTALL)).code).toBe(0);
+    writeConfig(`{"plugin": [["${spec()}", {"backendUrl": "https://staging-api.armoriq.ai"}]]}`);
+    const r = await run(INSTALL, ["--skip-login"], { ARMORIQ_BACKEND_URL: "" });
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("switched this install from staging (https://staging-api.armoriq.ai) to production (https://api.armoriq.ai)");
+    expect(r.out).toContain("run the dev installer instead: curl -fsSL https://armoriq.ai/install_armoropencode_dev.sh | bash");
+    expect(r.out).not.toContain("ARMORIQ_BACKEND_URL=https://staging-api.armoriq.ai");
+    expect(JSON.parse(readFileSync(configPath(), "utf8")).plugin[0][1]).toEqual({ backendUrl: "https://api.armoriq.ai" });
+  });
+
   test("a broken secondary config stops the install before login and before any write", async () => {
     withOpencode();
     writeConfig(`{ "theme": "x" }`, "opencode.jsonc");
