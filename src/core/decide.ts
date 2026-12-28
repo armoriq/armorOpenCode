@@ -112,6 +112,9 @@ function afterPolicy(input: DecideInput, policyHold: Decision | null): Decision 
   if (!token) {
     return deny("intent_plan_missing", `the intent plan has no token. ${RECOVER}`);
   }
+  if (token.status === "pending") {
+    return deny("intent_plan_missing", "ArmorIQ is still issuing the intent token for this plan. Retry in a few seconds.");
+  }
   if (now >= token.expiresAt) {
     return deny("intent_token_expired", `the intent token expired. ${RECOVER}`);
   }

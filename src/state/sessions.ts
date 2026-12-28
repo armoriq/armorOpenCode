@@ -10,6 +10,7 @@ export interface SessionStore {
   root(id: SessionID): Session;
   setPlan(id: SessionID, plan: Plan, token: Token | null): void;
   setToken(id: SessionID, token: Token): void;
+  mirror(id: SessionID, planId: string, token: Token | null): void;
   clearPlan(id: SessionID): void;
   noteRevision(id: SessionID): void;
   beginMessage(id: SessionID, messageId: string): void;
@@ -36,7 +37,8 @@ type Snapshot = {
 
 type SnapshotToken =
   | { status: "active"; jwt: string; intent: Record<string, unknown>; expiresAt: number; deniedTools: string[]; heldTools: string[] }
-  | { status: "refused"; code: "account_revoked" | "billing_blocked" };
+  | { status: "refused"; code: "account_revoked" | "billing_blocked" }
+  | { status: "pending" };
 
 // In-memory owner of all session state; per-session snapshot files written in the background.
 export function createSessionStore(dir: string, defaultMode: () => Mode): SessionStore {
@@ -138,6 +140,15 @@ export function createSessionStore(dir: string, defaultMode: () => Mode): Sessio
       touch(id);
     },
 
+    mirror(id, planId, token) {
+      const s = sessions.get(id);
+      if (!s?.plan) return;
+      if (s.plan.id === planId && sameToken(s.token, token)) return;
+      s.plan = { ...s.plan, id: planId };
+      s.token = token;
+      touch(id);
+    },
+
     clearPlan(id) {
       const s = must(id);
       s.plan = null;
@@ -225,8 +236,14 @@ function fromSnapshot(snap: Snapshot): Omit<Session, "id" | "mode"> {
 }
 
 function fromSnapshotToken(t: SnapshotToken): Token {
-  if (t.status === "refused") return t;
+  if (t.status === "refused" || t.status === "pending") return t;
   return { ...t, deniedTools: new Set(t.deniedTools), heldTools: new Set(t.heldTools) };
+}
+
+function sameToken(a: Token | null, b: Token | null): boolean {
+  if (a === null || b === null) return a === b;
+  if (a.status !== "active" || b.status !== "active") return a.status === b.status;
+  return a.jwt === b.jwt && a.expiresAt === b.expiresAt && a.deniedTools.size === b.deniedTools.size && [...a.deniedTools].every((t) => b.deniedTools.has(t));
 }
 
 // Runs once at setup, so synchronous reads stay off the tool-call path.
@@ -300,6 +317,7 @@ function isPlan(p: unknown): p is Plan {
 function isSnapshotToken(t: unknown): t is SnapshotToken {
   if (!t || typeof t !== "object") return false;
   const x = t as SnapshotToken;
+  if (x.status === "pending") return true;
   if (x.status === "refused") return x.code === "account_revoked" || x.code === "billing_blocked";
   return (
     x.status === "active" &&

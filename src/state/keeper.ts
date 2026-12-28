@@ -1,0 +1,330 @@
+import type { IntentToken } from "@armoriq/sdk-next";
+import type { SessionRecord, SessionTokenState } from "@armoriq/sdk-next/plugin";
+import { plugin, readyEdge, type ReadyEdge } from "../io/edge.ts";
+import type { ActiveToken, Log, Login, Plan, Pump, SessionID } from "../types.ts";
+import { createKeeperStore, type KeeperStore } from "./keeper-store.ts";
+import { refusalStatus, type LoginPosture } from "./posture.ts";
+import type { SessionStore } from "./sessions.ts";
+
+export const AGENT_ID = "opencode";
+export const KEEPER_TICK_MS = 5_000;
+export const TOKEN_VALIDITY_SECONDS = 3600;
+const REGISTER_WAIT_MS = 10_000;
+const POLL_MS = 100;
+const ACTIVITY_FLUSH_MS = 60_000;
+const STOP_WAIT_MS = 2_000;
+const UPDATE_TRIES = 3;
+
+export type Registered =
+  | { kind: "active"; token: ActiveToken }
+  | { kind: "too_large" }
+  | { kind: "refused"; reason: string }
+  | { kind: "pending"; reason: string | null };
+export type Revoked = { ok: true; revoked: boolean } | { ok: false; reason: string };
+export const NOT_HELD = "this session holds no intent token";
+
+export interface Keeper extends Pump {
+  register(login: Login, sessionId: SessionID, plan: Plan): Promise<Registered>;
+  revoke(login: Login, sessionId: SessionID, reason: string): Promise<Revoked>;
+  ended(sessionId: SessionID): void;
+  touch(sessionId: SessionID): void;
+}
+
+type Holding = Extract<SessionTokenState, { kind: "active" | "pending_reanchor" }>;
+
+export function toSdkPlan(plan: Omit<Plan, "id">): Record<string, unknown> {
+  return {
+    goal: plan.goal,
+    steps: plan.steps.map((s) => ({
+      action: s.tool,
+      tool: s.tool,
+      mcp: AGENT_ID,
+      description: s.action,
+      ...(s.params && { arguments: s.params }),
+      metadata: s.params ? { inputs: s.params } : {},
+    })),
+    metadata: { goal: plan.goal, source: "opencode-registered", plan_hash: plan.hash },
+  };
+}
+
+export function tokenOf(token: IntentToken): ActiveToken {
+  return {
+    status: "active",
+    jwt: token.jwtToken,
+    expiresAt: Math.round(token.expiresAt * 1000),
+    intent: { ...token },
+    deniedTools: new Set(token.planCheck?.validated ? token.planCheck.deniedTools : []),
+    heldTools: new Set(),
+  };
+}
+
+const holding = (state: SessionTokenState | undefined): state is Holding => state?.kind === "active" || state?.kind === "pending_reanchor";
+
+const planHashIn = (state: SessionTokenState | undefined): unknown =>
+  state && "plan" in state ? (state.plan as { metadata?: { plan_hash?: unknown } }).metadata?.plan_hash : undefined;
+
+export function createKeeper(deps: {
+  dataDir: string;
+  sessions: SessionStore;
+  login: () => Login | null;
+  posture: LoginPosture;
+  log: Log;
+  clock?: () => number;
+  tickMs?: number;
+  registerWaitMs?: number;
+}): Keeper {
+  const { sessions, log } = deps;
+  const clock = deps.clock ?? Date.now;
+  const stores = new Map<string, KeeperStore>();
+  const mintedBy = new Map<SessionID, Login>();
+  const activity = new Map<SessionID, number>();
+  const flushed = new Map<SessionID, number>();
+  const inflight = new Set<Promise<unknown>>();
+  const ticking = new Map<SessionID, Promise<void>>();
+  const again = new Set<SessionID>();
+  const failures = new Map<SessionID, { error: string; refusal: string | null }>();
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let running: Promise<void> | null = null;
+  let queued: Promise<void> | null = null;
+  let stopped = false;
+
+  const storeOf = (edge: ReadyEdge): KeeperStore => {
+    let store = stores.get(edge.loginTag);
+    if (!store) {
+      store = createKeeperStore(deps.dataDir, edge.loginTag, clock);
+      stores.set(edge.loginTag, store);
+    }
+    return store;
+  };
+
+  const track = <T>(p: Promise<T>): Promise<T> => {
+    inflight.add(p);
+    void p.finally(() => inflight.delete(p)).catch(() => {});
+    return p;
+  };
+
+  const describe = (error: unknown, login: Login): string => {
+    const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    return text.split(login.apiKey).join("[redacted]").slice(0, 300);
+  };
+
+  const refusalOf = (error: unknown, login: Login): string | null => {
+    const status = refusalStatus(error);
+    if (status === null) return null;
+    const code = (error as { code?: unknown }).code;
+    const text = `${error instanceof Error ? error.message : String(error)} (HTTP ${status}${typeof code === "string" ? `, ${code}` : ""})`;
+    return text.split(login.apiKey).join("[redacted]").slice(0, 300);
+  };
+
+  async function change(store: KeeperStore, sessionId: string, next: (r: SessionRecord) => SessionRecord | null): Promise<boolean> {
+    for (let i = 0; i < UPDATE_TRIES; i++) {
+      const current = (await store.read(sessionId)) ?? { state: { kind: "no_plan" }, generation: 0, lastActivityAt: clock() };
+      if (next(current) === null) return false;
+      if (await store.update(sessionId, current.generation, (r) => next(r) ?? r)) return true;
+    }
+    return false;
+  }
+
+  function adopt(login: Login, edge: ReadyEdge, sessionId: SessionID, record: SessionRecord | null): void {
+    if (!sessions.has(sessionId)) return;
+    const plan = sessions.get(sessionId).plan;
+    if (!plan) return;
+    const previous = mintedBy.get(sessionId);
+    if (previous && readyEdge(previous)?.loginTag !== edge.loginTag) {
+      mintedBy.delete(sessionId);
+      void track(revokeWith(previous, sessionId, "the ArmorIQ login changed"));
+    }
+    const state = record?.state;
+    const ours = planHashIn(state) === plan.hash;
+    if (ours && state?.kind === "active") {
+      mintedBy.set(sessionId, login);
+      sessions.mirror(sessionId, state.token.planId, tokenOf(state.token));
+    } else if (ours && (state?.kind === "pending" || state?.kind === "pending_reanchor")) {
+      sessions.mirror(sessionId, plan.id, { status: "pending" });
+    } else {
+      sessions.mirror(sessionId, "", null);
+    }
+  }
+
+  async function flushActivity(store: KeeperStore): Promise<void> {
+    for (const [id, at] of activity) {
+      if (at - (flushed.get(id) ?? 0) < ACTIVITY_FLUSH_MS) continue;
+      flushed.set(id, at);
+      await store.touch(id, at).catch(() => {});
+    }
+    activity.clear();
+  }
+
+  async function adoptFrom(login: Login, edge: ReadyEdge, store: KeeperStore, sessionId: SessionID): Promise<void> {
+    if (!sessions.has(sessionId)) return;
+    const s = sessions.get(sessionId);
+    if (s.parentId === null && s.plan) adopt(login, edge, sessionId, await store.read(sessionId));
+  }
+
+  function tickOne(login: Login, edge: ReadyEdge, store: KeeperStore, sessionId: SessionID): Promise<void> {
+    const current = ticking.get(sessionId);
+    if (current) {
+      again.add(sessionId);
+      return current;
+    }
+    const one: KeeperStore = { ...store, activeSessions: async () => [sessionId] };
+    const run = track(
+      plugin()
+        .tick({ store: one, edge, userId: login.userId, agentId: AGENT_ID, validitySeconds: TOKEN_VALIDITY_SECONDS, clock })
+        .catch((error: unknown) => [error])
+        .then(async (errors) => {
+          if (errors.length) failures.set(sessionId, { error: describe(errors[0], login), refusal: refusalOf(errors[0], login) });
+          for (const error of errors) deps.posture.note(login, error);
+          await adoptFrom(login, edge, store, sessionId);
+        })
+        .catch((error) => log.error("keeper tick failed", { sessionID: sessionId, error: String(error) }))
+        .finally(() => {
+          ticking.delete(sessionId);
+          if (again.delete(sessionId) && !stopped) void tickOne(login, edge, store, sessionId);
+        }),
+    );
+    ticking.set(sessionId, run);
+    return run;
+  }
+
+  async function runOnce(): Promise<void> {
+    const login = deps.login();
+    const edge = readyEdge(login);
+    if (!login || !edge) return;
+    const store = storeOf(edge);
+    await flushActivity(store);
+    const due = new Set((await store.activeSessions(clock() - TOKEN_VALIDITY_SECONDS * 1000)) as SessionID[]);
+    for (const id of due) void tickOne(login, edge, store, id);
+    for (const s of sessions.all()) if (!due.has(s.id)) await adoptFrom(login, edge, store, s.id);
+  }
+
+  function kick(): Promise<void> {
+    if (stopped) return Promise.resolve();
+    if (!running) {
+      running = track(
+        runOnce()
+          .catch((error) => log.error("keeper tick failed", { error: String(error) }))
+          .finally(() => {
+            running = null;
+          }),
+      );
+      return running;
+    }
+    queued ??= running.then(() => {
+      queued = null;
+      return kick();
+    });
+    return queued;
+  }
+
+  async function revokeWith(login: Login, sessionId: SessionID, reason: string): Promise<Revoked> {
+    const edge = readyEdge(login);
+    if (!edge) return { ok: false, reason: "ArmorIQ is not signed in" };
+    const store = storeOf(edge);
+    let held: Holding | null = null;
+    const marked = await change(store, sessionId, (r) => {
+      if (holding(r.state)) held = r.state;
+      else if (r.state.kind !== "pending" && r.state.kind !== "too_large") return null;
+      return { ...r, state: { kind: "revoked", at: clock() } };
+    });
+    if (!marked) return { ok: false, reason: NOT_HELD };
+    const token = (held as Holding | null)?.token;
+    if (!token) return { ok: true, revoked: false };
+    try {
+      await plugin().revoke({ transport: edge.backgroundTransport() }, token, reason, { cascade: true });
+      deps.posture.note(login, { status: 200 });
+      return { ok: true, revoked: true };
+    } catch (error) {
+      deps.posture.note(login, error);
+      const restore = held;
+      await change(store, sessionId, (r) => (r.state.kind === "revoked" ? { ...r, state: restore! } : null));
+      return { ok: false, reason: describe(error, login) };
+    }
+  }
+
+  return {
+    start() {
+      if (timer || stopped) return;
+      timer = setInterval(() => void kick(), deps.tickMs ?? KEEPER_TICK_MS);
+      timer.unref?.();
+      void kick();
+    },
+
+    kick: () => void kick(),
+
+    async register(login, sessionId, plan) {
+      const edge = readyEdge(login);
+      if (!edge) return { kind: "pending", reason: "ArmorIQ is not signed in" };
+      const store = storeOf(edge);
+      const sdkPlan = toSdkPlan(plan);
+      const planHash = plugin().planHashOf(sdkPlan);
+      const now = clock();
+      failures.delete(sessionId);
+      const wrote = await change(store, sessionId, (r) => ({
+        ...r,
+        lastActivityAt: now,
+        state:
+          holding(r.state) && now < r.state.token.expiresAt * 1000
+            ? plugin().toPendingReanchor(r.state, sdkPlan)
+            : { kind: "pending", plan: sdkPlan, planHash, attempts: 0, nextAttemptAt: 0 },
+      }));
+      if (!wrote) return { kind: "pending", reason: "the session record is busy" };
+      void kick();
+      const deadline = Date.now() + (deps.registerWaitMs ?? REGISTER_WAIT_MS);
+      for (;;) {
+        const record = await store.read(sessionId);
+        const state = record?.state;
+        const current = planHashIn(state) === plan.hash;
+        if (current && state?.kind === "active") {
+          adopt(login, edge, sessionId, record);
+          return { kind: "active", token: tokenOf(state.token) };
+        }
+        if (current && state?.kind === "too_large") return { kind: "too_large" };
+        if (current && (state?.kind === "pending" || state?.kind === "pending_reanchor") && (state.attempts > 0 || record?.billing === "degraded")) {
+          await Promise.race([ticking.get(sessionId), new Promise((r) => setTimeout(r, Math.max(0, deadline - Date.now())))]);
+          const failed = failures.get(sessionId);
+          return failed?.refusal ? { kind: "refused", reason: failed.refusal } : { kind: "pending", reason: failed?.error ?? null };
+        }
+        if (!current || Date.now() >= deadline) return { kind: "pending", reason: current ? null : "a newer plan replaced this one" };
+        await new Promise((r) => setTimeout(r, POLL_MS));
+      }
+    },
+
+    revoke: (login, sessionId, reason) => revokeWith(login, sessionId, reason),
+
+    ended(sessionId) {
+      const owner = mintedBy.get(sessionId) ?? deps.login();
+      mintedBy.delete(sessionId);
+      activity.delete(sessionId);
+      flushed.delete(sessionId);
+      failures.delete(sessionId);
+      if (!owner) return;
+      void track(
+        revokeWith(owner, sessionId, "opencode session deleted").then(async (r) => {
+          if (!r.ok && r.reason !== NOT_HELD) log.warn("intent token revoke failed", { sessionID: sessionId, reason: r.reason });
+          const edge = readyEdge(owner);
+          if (edge) await storeOf(edge).remove(sessionId);
+        }),
+      );
+    },
+
+    touch(sessionId) {
+      activity.set(sessionId, clock());
+    },
+
+    async stop() {
+      stopped = true;
+      if (timer) clearInterval(timer);
+      timer = null;
+      if (inflight.size === 0) return;
+      let wait: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled(inflight),
+        new Promise((r) => {
+          wait = setTimeout(r, STOP_WAIT_MS);
+        }),
+      ]);
+      clearTimeout(wait);
+    },
+  };
+}
