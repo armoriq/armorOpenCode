@@ -25,7 +25,7 @@ const SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const TMP_MAX_AGE_MS = 60_000;
 
 type Snapshot = {
-  v: 1;
+  v: 2;
   id: string;
   parentId: string | null;
   plan: Plan | null;
@@ -35,10 +35,7 @@ type Snapshot = {
   currentMessageId: string | null;
 };
 
-type SnapshotToken =
-  | { status: "active"; jwt: string; intent: Record<string, unknown>; expiresAt: number; deniedTools: string[]; heldTools: string[] }
-  | { status: "refused"; code: "account_revoked" | "billing_blocked" }
-  | { status: "pending" };
+type SnapshotToken = { status: "active"; jwt: string; expiresAt: number; deniedTools: string[] } | { status: "pending" };
 
 // In-memory owner of all session state; per-session snapshot files written in the background.
 export function createSessionStore(dir: string, defaultMode: () => Mode): SessionStore {
@@ -204,7 +201,7 @@ function snapshotPath(dir: string, id: string): string {
 function toSnapshot(s: Session): Snapshot {
   const t = s.token;
   return {
-    v: 1,
+    v: 2,
     id: s.id,
     parentId: s.parentId,
     plan: s.plan,
@@ -212,7 +209,7 @@ function toSnapshot(s: Session): Snapshot {
       t === null
         ? null
         : t.status === "active"
-          ? { status: "active", jwt: t.jwt, intent: { ...t.intent }, expiresAt: t.expiresAt, deniedTools: [...t.deniedTools], heldTools: [...t.heldTools] }
+          ? { status: "active", jwt: t.jwt, expiresAt: t.expiresAt, deniedTools: [...t.deniedTools] }
           : t,
     stepCursor: s.stepCursor,
     revisionsThisMessage: s.revisionsThisMessage,
@@ -236,8 +233,8 @@ function fromSnapshot(snap: Snapshot): Omit<Session, "id" | "mode"> {
 }
 
 function fromSnapshotToken(t: SnapshotToken): Token {
-  if (t.status === "refused" || t.status === "pending") return t;
-  return { ...t, deniedTools: new Set(t.deniedTools), heldTools: new Set(t.heldTools) };
+  if (t.status === "pending") return t;
+  return { ...t, deniedTools: new Set(t.deniedTools) };
 }
 
 function sameToken(a: Token | null, b: Token | null): boolean {
@@ -281,12 +278,12 @@ function removeAbandoned(tmp: string): void {
 
 function parseSnapshot(raw: unknown): Snapshot | null {
   if (!raw || typeof raw !== "object") return null;
-  const r = raw as Partial<Snapshot>;
-  if (r.v !== 1 || typeof r.id !== "string") return null;
+  const r = raw as Omit<Partial<Snapshot>, "v"> & { v?: unknown };
+  if ((r.v !== 1 && r.v !== 2) || typeof r.id !== "string") return null;
   const plan = isPlan(r.plan) ? r.plan : null;
-  const token = isSnapshotToken(r.token) ? r.token : null;
+  const token = r.v === 2 && isSnapshotToken(r.token) ? r.token : null;
   return {
-    v: 1,
+    v: 2,
     id: r.id,
     parentId: stringOrNull(r.parentId),
     plan,
@@ -318,13 +315,5 @@ function isSnapshotToken(t: unknown): t is SnapshotToken {
   if (!t || typeof t !== "object") return false;
   const x = t as SnapshotToken;
   if (x.status === "pending") return true;
-  if (x.status === "refused") return x.code === "account_revoked" || x.code === "billing_blocked";
-  return (
-    x.status === "active" &&
-    typeof x.jwt === "string" &&
-    typeof (x.intent as { signature?: unknown } | undefined)?.signature === "string" &&
-    typeof x.expiresAt === "number" &&
-    Array.isArray(x.deniedTools) &&
-    Array.isArray(x.heldTools)
-  );
+  return x.status === "active" && typeof x.jwt === "string" && typeof x.expiresAt === "number" && Array.isArray(x.deniedTools);
 }

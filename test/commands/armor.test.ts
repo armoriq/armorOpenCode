@@ -27,7 +27,7 @@ describe("/armor", () => {
     rt.sessions.setPlan(
       sid("s"),
       { id: "plan-9", hash: "h", goal: "fix the build", steps: [{ action: "run tests", tool: "bash" }, { action: "edit", tool: "edit" }], revision: 2, registeredInMessage: "m" },
-      { status: "active", jwt: "j", intent: {}, expiresAt, deniedTools: new Set(), heldTools: new Set() },
+      { status: "active", jwt: "j", expiresAt, deniedTools: new Set() },
     );
     rt.sessions.advance(sid("s"), 0);
     const out = handleArmorCommand("/armor status", "s", rt)!;
@@ -44,10 +44,10 @@ describe("/armor", () => {
     const rt = await fakeRuntime(login);
     rt.sessions.open(sid("p"), null, "enforce");
     rt.sessions.open(sid("c"), sid("p"), "enforce");
-    rt.sessions.setToken(sid("p"), { status: "refused", code: "billing_blocked" });
+    rt.sessions.setToken(sid("p"), { status: "pending" });
     const out = handleArmorCommand("/armor status", "c", rt)!;
     expect(out).toContain("Subagent of session p");
-    expect(out).toContain("Token: refused (billing_blocked)");
+    expect(out).toContain("Token: being issued");
   });
 
   test("policy prints the policy summary and evaluates a named tool", async () => {

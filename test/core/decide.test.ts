@@ -41,10 +41,8 @@ const PLAN = makePlan([{ action: "read" }, { action: "edit" }, { action: "bash",
 const active = (over: Partial<Extract<Token, { status: "active" }>> = {}): Token => ({
   status: "active",
   jwt: "jwt",
-  intent: {},
   expiresAt: NOW + 60_000,
   deniedTools: new Set(),
-  heldTools: new Set(),
   ...over,
 });
 
@@ -146,23 +144,21 @@ describe("decide", () => {
     expect(run("glob", { pattern: "*" }, { policy: strict, session: planless })).toMatchObject({ kind: "deny", code: "policy_forbid" });
   });
 
-  test("read-only tools still honour the backend's denied and held lists on a live token", () => {
+  test("read-only tools still honour the backend's denied list on a live token", () => {
     expect(run("webfetch", { url: "https://x" }, { session: session({ token: active({ deniedTools: new Set(["webfetch"]) }) }) })).toMatchObject({
       kind: "deny",
       code: "backend_denied_tool",
     });
-    expect(run("read", { filePath: "a" }, { session: session({ token: active({ heldTools: new Set(["read"]) }) }) })).toMatchObject({ kind: "hold" });
     expect(run("read", { filePath: "a" }, { session: session({ token: active({ expiresAt: NOW - 1 }) }) })).toMatchObject({ kind: "allow" });
-    expect(run("read", { filePath: "a" }, { session: session({ token: { status: "refused", code: "account_revoked" } }) })).toMatchObject({ kind: "allow" });
+    expect(run("read", { filePath: "a" }, { session: session({ token: { status: "pending" } }) })).toMatchObject({ kind: "allow" });
   });
 
-  test("token checks: expired, denied by the backend, held by the backend", () => {
+  test("token checks: expired and denied by the backend", () => {
     expect(run("edit", {}, { session: session({ token: active({ expiresAt: NOW }) }) })).toMatchObject({ code: "intent_token_expired" });
     expect(run("edit", {}, { session: session({ token: active({ deniedTools: new Set(["edit"]) }) }) })).toMatchObject({
       kind: "deny",
       code: "backend_denied_tool",
     });
-    expect(run("edit", {}, { session: session({ token: active({ heldTools: new Set(["edit"]) }) }) })).toMatchObject({ kind: "hold" });
   });
 
   test("backend tool lists also match the plan step's own action name", () => {
@@ -170,13 +166,10 @@ describe("decide", () => {
     expect(run("edit", {}, { session: s })).toMatchObject({ code: "backend_denied_tool" });
   });
 
-  test("a refused token blocks side effects with the account reason", () => {
-    expect(run("edit", {}, { session: session({ token: { status: "refused", code: "account_revoked" } }) })).toMatchObject({
-      code: "account_revoked",
-    });
-    expect(run("edit", {}, { session: session({ plan: null, token: { status: "refused", code: "billing_blocked" } }) })).toMatchObject({
-      code: "billing_blocked",
-    });
+  test("a token still being issued blocks side effects and says to retry", () => {
+    const d = run("edit", {}, { session: session({ token: { status: "pending" } }) });
+    expect(d).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
+    expect((d as { reason: string }).reason).toContain("still issuing");
   });
 
   test("a plan without a token is not active", () => {

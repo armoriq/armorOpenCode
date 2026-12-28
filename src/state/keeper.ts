@@ -52,9 +52,7 @@ export function tokenOf(token: IntentToken): ActiveToken {
     status: "active",
     jwt: token.jwtToken,
     expiresAt: Math.round(token.expiresAt * 1000),
-    intent: { ...token },
     deniedTools: new Set(token.planCheck?.validated ? token.planCheck.deniedTools : []),
-    heldTools: new Set(),
   };
 }
 

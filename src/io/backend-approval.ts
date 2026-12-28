@@ -1,6 +1,6 @@
 import type { Login } from "../types.ts";
 import { authHeaders } from "./backend-audit.ts";
-import { AGENT_ID } from "./backend-intent.ts";
+import { AGENT_ID } from "../state/keeper.ts";
 
 export const APPROVAL_TIMEOUT_MS = 5000;
 

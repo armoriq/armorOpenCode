@@ -1,6 +1,5 @@
 import type { Posture as SdkPosture } from "@armoriq/sdk-next/plugin";
 import { plugin, readyEdge } from "../io/edge.ts";
-import type { CallResult } from "../io/backend-audit.ts";
 import type { Log, Login } from "../types.ts";
 import { statSync } from "node:fs";
 import { join } from "node:path";
@@ -10,7 +9,6 @@ export type Posture = SdkPosture | { kind: "signed_out" };
 export interface LoginPosture {
   of(login: Login | null): Posture;
   note(login: Login | null, outcome: unknown): void;
-  noteLegacy(login: Login | null, result: CallResult<unknown>): void;
 }
 
 const NOT_REFUSALS: ReadonlySet<number> = new Set([401, 403, 408, 429]);
@@ -67,13 +65,5 @@ export function createPosture(deps: { dataDir: string; log: Log; onRelogin?: (lo
     }
   }
 
-  return {
-    of,
-    note,
-    noteLegacy(login, result) {
-      if (result.ok) return note(login, { status: 200 });
-      if (result.relogin) return note(login, { status: 403, data: { error: "relogin_required" } });
-      if (result.unreachable) note(login, Object.assign(new Error(result.reason), { name: "EdgeUnavailableError" }));
-    },
-  };
+  return { of, note };
 }

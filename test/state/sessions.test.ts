@@ -15,7 +15,7 @@ const plan = (tools: string[], revision = 1): Plan => ({
   revision,
   registeredInMessage: "m1",
 });
-const active = (): Token => ({ status: "active", jwt: "jwt", intent: { signature: "sig" }, expiresAt: Date.now() + 3_600_000, deniedTools: new Set(["rm"]), heldTools: new Set(["deploy"]) });
+const active = (): Token => ({ status: "active", jwt: "jwt", expiresAt: Date.now() + 3_600_000, deniedTools: new Set(["rm"]) });
 
 describe("session store", () => {
   test("root follows parentId through nested subagents", () => {
@@ -85,15 +85,10 @@ describe("session store", () => {
     expect(t?.status).toBe("active");
     if (t?.status === "active") {
       expect(t.deniedTools.has("rm")).toBe(true);
-      expect(t.heldTools.has("deploy")).toBe(true);
-      expect(t.intent).toEqual({ signature: "sig" });
     }
   });
 
-  test.each([
-    ["no intent token, as an earlier version wrote it", undefined],
-    ["an intent token with no signature", {}],
-  ])("a snapshot whose token carries %s is restored with the plan and no token", async (_name, intent) => {
+  test("a snapshot an earlier version wrote is restored with its plan and no token", async () => {
     const d = dir();
     const first = createSessionStore(d, () => "enforce");
     first.open(sid("ses_old"), null, "enforce");
@@ -101,12 +96,25 @@ describe("session store", () => {
     await Bun.sleep(250);
     const file = path.join(d, "ses_old.json");
     const snap = JSON.parse(readFileSync(file, "utf8"));
-    snap.token.intent = intent;
-    writeFileSync(file, JSON.stringify(snap));
+    writeFileSync(file, JSON.stringify({ ...snap, v: 1, token: { ...snap.token, intent: { signature: "sig" }, heldTools: [] } }));
 
     const restored = createSessionStore(d, () => "enforce").open(sid("ses_old"), null, "enforce");
     expect(restored.plan).toEqual(plan(["bash"]));
     expect(restored.token).toBeNull();
+  });
+
+  test("mirror adopts the keeper's plan id and token and keeps the step cursor", () => {
+    const s = createSessionStore(dir(), () => "enforce");
+    s.open(sid("a"), null, "enforce");
+    s.setPlan(sid("a"), { ...plan(["bash", "edit"]), id: "" }, { status: "pending" });
+    s.advance(sid("a"), 0);
+    s.mirror(sid("a"), "plan-minted", active());
+    expect(s.get(sid("a")).plan?.id).toBe("plan-minted");
+    expect(s.get(sid("a")).token?.status).toBe("active");
+    expect(s.get(sid("a")).stepCursor).toBe(1);
+    s.mirror(sid("a"), "", null);
+    expect(s.get(sid("a")).plan?.id).toBe("");
+    expect(s.get(sid("a")).token).toBeNull();
   });
 
   test("snapshot writes are coalesced and do not block the caller", async () => {
