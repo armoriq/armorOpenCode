@@ -122,7 +122,7 @@ export const ArmorOpenCode: Plugin = async (input, options) => {
     },
 
     "experimental.chat.system.transform": async (i, o) => {
-      const directive = i.sessionID ? host.systemDirective(sid(i.sessionID)) : null;
+      const directive = i.sessionID ? await host.systemDirective(sid(i.sessionID)) : null;
       if (directive) o.system.push(directive);
     },
 

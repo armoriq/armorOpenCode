@@ -142,6 +142,10 @@ export class Runtime {
     return () => this.noticeListeners.delete(listener);
   }
 
+  orgSettled(id: SessionID): Promise<void> {
+    return this.orgReady.get(id) ?? Promise.resolve();
+  }
+
   async before(call: ToolCall): Promise<void> {
     this.ensureSession(call.sessionId);
     // Every call that starts before the answer is in waits for it, parallel first calls included.

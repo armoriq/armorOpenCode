@@ -117,7 +117,7 @@ test("delegation preserves all members, errors and receiver binding", async () =
   h.toolAfter({ callId: "a", tool: "bash" }, "output"); h.toolFailed({ callId: "b", tool: "bash" }, "error");
   h.userPrompt({ sessionId, messageId: "message", text: "hello" });
   h.event({ kind: "session_title", sessionId, title: "title" });
-  expect(h.systemDirective(sessionId)).toBe(inner.systemDirective(sessionId));
+  expect(await h.systemDirective(sessionId)).toBe(await inner.systemDirective(sessionId));
   expect(h.armorCommand(sessionId, "status")).toBe(inner.armorCommand(sessionId, "status"));
   expect(h.hasSession(sessionId)).toBe(inner.hasSession(sessionId));
   expect(h.ownTools.policyRead(call, "bash")).toBe(inner.ownTools.policyRead(call, "bash"));

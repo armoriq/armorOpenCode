@@ -130,6 +130,7 @@ export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()
     org: { current: () => ({ mode: "enforce", notices: false }), known: () => true, refresh: async () => {} },
     noticeListeners: new Set(),
     orgReady: new Map(),
+    orgSettled: async () => {},
     onNotice: () => () => {},
     log,
     login: () => current,
