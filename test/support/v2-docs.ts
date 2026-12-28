@@ -1,5 +1,7 @@
 import { compile, parseYaml, type PolicyDocument } from "@armoriq/policy-ir";
-import type { BundleAgent, BundlePolicyEntry } from "../../src/core/policy-v2.ts";
+import type { BundleAgent } from "../../src/core/v2-decision.ts";
+
+type BundlePolicyEntry = BundleAgent["policies"][number];
 
 // Compiles armor.io/v2 YAML the way the backend does, so tests evaluate real documents.
 export function v2Doc(policyId: string, target: "org" | "agent", rules: Record<string, "allow" | "hold" | "block">, files: string[] = []): PolicyDocument {
@@ -37,5 +39,5 @@ export function entry(
 }
 
 export function agentWith(policies: BundlePolicyEntry[], over: Partial<BundleAgent> = {}): BundleAgent {
-  return { agentId: "armoropencode", name: "armoropencode", inactive: false, policy: null, policies, tools: [], members: [], ...over };
+  return { agentId: "armoropencode", name: "armoropencode", registeredName: "armoropencode", registered: true, inactive: false, policy: null, policies, tools: [], members: [], ...over };
 }

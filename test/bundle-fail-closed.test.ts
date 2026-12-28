@@ -10,7 +10,8 @@ import { createPolicyBundle } from "../src/state/policy-bundle.ts";
 import { createSessionStore } from "../src/state/sessions.ts";
 import { OWN_TOOL_NAMES } from "../src/tools/intent.ts";
 import type { CompiledPolicy, Login, SessionID } from "../src/types.ts";
-import { memoryLog } from "./io/helpers/stub.ts";
+import { legacyResult } from "../src/io/edge.ts";
+import { memoryLog, scratch as scratchDir } from "./io/helpers/stub.ts";
 import { fakeRuntime } from "./support/intent-harness.ts";
 
 const allow: CompiledPolicy = { hash: "h", intentRequired: false, evaluate: () => ({ effect: "permit", ruleId: null, reason: "" }) };
@@ -56,10 +57,11 @@ describe("signed in without a usable workspace bundle", () => {
     expect(rows.filter((r) => r.status === "blocked")).toHaveLength(5);
   });
 
-  test("a stale bundle blocks non-read calls too", async () => {
+  test("a bundle not confirmed recently while ArmorIQ is unreachable blocks non-read calls as backend_unreachable", async () => {
     const { rt, host } = await runtime(login);
-    rt.bundle = { state: () => ({ status: "stale", agent: undefined, checkedAt: 0 }), refresh: async () => {}, stop() {} };
-    expect(await outcome(host, "bash", { command: "ls" })).toContain("[policy_bundle_unavailable]");
+    const view = { status: "cached", agent: undefined, ageMs: 120_000, writesBlocked: true };
+    rt.bundle = { current: async () => view, view: () => view, stop() {} };
+    expect(await outcome(host, "bash", { command: "ls" })).toContain("[backend_unreachable]");
     expect(await outcome(host, "read", { filePath: "/repo/a.ts" })).toBe("allow");
   });
 
@@ -82,12 +84,37 @@ describe("signed in without a usable workspace bundle", () => {
     const live: Login = { ...login, backend: `http://127.0.0.1:${server.port}` };
     const { rt, host } = await runtime(live);
     rt.posture = createBackendPosture({ probe: probeBackend, log: memoryLog().log, onUnauthorized() {}, onRecovered() {} });
-    rt.bundle = createPolicyBundle({ log: memoryLog().log, login: () => live, report: rt.posture.report, intervalMs: 3_600_000 });
+    rt.bundle = createPolicyBundle({ log: memoryLog().log, login: () => live, dataDir: scratchDir(), report: (o: unknown) => rt.posture.report(legacyResult(o)), intervalMs: 3_600_000 });
     cleanup.push(() => rt.bundle.stop());
     expect(await outcome(host, "read", { filePath: "/repo/a.ts" })).toBe("allow");
     expect(await outcome(host, "write", { filePath: "/repo/a.ts", content: "x" })).toMatch(/\[(policy_bundle_unavailable|backend_unreachable)\]/);
     expect(await outcome(host, "bash", { command: "ls" })).toMatch(/\[(policy_bundle_unavailable|backend_unreachable)\]/);
   });
+});
+
+test("a 200 bundle answer with no agents list blocks non-read calls with a code and lets reads run", async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({}) });
+  cleanup.push(() => server.stop(true));
+  const live: Login = { ...login, backend: `http://127.0.0.1:${server.port}` };
+  const { rt, host } = await runtime(live);
+  rt.posture = createBackendPosture({ probe: probeBackend, log: memoryLog().log, onUnauthorized() {}, onRecovered() {} });
+  rt.bundle = createPolicyBundle({ log: memoryLog().log, login: () => live, dataDir: scratchDir(), report: (o: unknown) => rt.posture.report(legacyResult(o)), intervalMs: 3_600_000 });
+  cleanup.push(() => rt.bundle.stop());
+  expect(await outcome(host, "read", { filePath: "/repo/a.ts" })).toBe("allow");
+  expect(await outcome(host, "bash", { command: "ls" })).toContain("[policy_bundle_unavailable]");
+  expect(await outcome(host, "write", { filePath: "/repo/a.ts", content: "x" })).toContain("[policy_bundle_unavailable]");
+  expect(await outcome(host, "read", { filePath: "/repo/b.ts" }, "c-read-2")).toBe("allow");
+});
+
+test("a 404 from the policy route leaves the decision to the local policy instead of blocking non-read calls", async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("not found", { status: 404 }) });
+  cleanup.push(() => server.stop(true));
+  const live: Login = { ...login, backend: `http://127.0.0.1:${server.port}` };
+  const { rt, host } = await runtime(live);
+  rt.bundle = createPolicyBundle({ log: memoryLog().log, login: () => live, dataDir: scratchDir(), intervalMs: 3_600_000 });
+  cleanup.push(() => rt.bundle.stop());
+  expect(await outcome(host, "bash", { command: "ls" })).toBe("allow");
+  expect(await outcome(host, "write", { filePath: "/repo/a.ts", content: "x" })).toBe("allow");
 });
 
 test("/armor status says only reads run while the bundle is not loaded", async () => {
@@ -97,16 +124,16 @@ test("/armor status says only reads run while the bundle is not loaded", async (
   expect(handleArmorCommand("/armor status", sid, rt)).toContain("Workspace policy (v2): not loaded, so only read calls run");
 });
 
-test("a bundle 401 keeps the developer signed in and blocks non-read calls", async () => {
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("no", { status: 401 }) });
+for (const status of [401, 403]) test(`a bare bundle ${status} is an outage: the developer stays signed in and non-read calls are blocked`, async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("no", { status }) });
   cleanup.push(() => server.stop(true));
   const live: Login = { ...login, backend: `http://127.0.0.1:${server.port}` };
   const { rt, host } = await runtime(live);
   const signedOut: string[] = [];
   rt.posture = createBackendPosture({ probe: probeBackend, log: memoryLog().log, onUnauthorized: (r) => void signedOut.push(r), onRecovered() {} });
-  rt.bundle = createPolicyBundle({ log: memoryLog().log, login: () => live, report: rt.posture.report, intervalMs: 3_600_000 });
+  rt.bundle = createPolicyBundle({ log: memoryLog().log, login: () => live, dataDir: scratchDir(), report: (o: unknown) => rt.posture.report(legacyResult(o)), intervalMs: 3_600_000 });
   cleanup.push(() => rt.bundle.stop());
-  expect(await outcome(host, "bash", { command: "ls" })).toContain("[policy_bundle_unavailable]");
+  expect(await outcome(host, "bash", { command: "ls" })).toMatch(/\[(policy_bundle_unavailable|backend_unreachable)\]/);
   expect(signedOut).toEqual([]);
   expect(rt.login()).toEqual(live);
 });

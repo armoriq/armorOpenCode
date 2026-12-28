@@ -3,7 +3,7 @@ import { toAuditRow } from "../../src/core/audit.ts";
 import type { BuiltinContext } from "../../src/core/builtin-rules.ts";
 import { decide } from "../../src/core/decide.ts";
 import { compilePolicy, DEFAULT_POLICY_SOURCE } from "../../src/core/policy.ts";
-import { evaluateV2, type BundleAgent } from "../../src/core/policy-v2.ts";
+import { decideFromBundle, type BundleAgent } from "../../src/core/v2-decision.ts";
 import type { CompiledPolicy, Session, SessionID } from "../../src/types.ts";
 import { agentWith, entry, v2Doc } from "../support/v2-docs.ts";
 
@@ -37,13 +37,13 @@ const session: Session = {
 const call = (tool: string) => ({ sessionId: session.id, callId: "c1", tool, args: { command: "ls" } });
 
 function run(tool: string, agent: BundleAgent | null, policy: CompiledPolicy = allowAll) {
-  const v2 = agent ? evaluateV2(agent, { tool, arguments: { command: "ls" } }, NOW) : null;
+  const v2 = agent ? decideFromBundle(agent, { tool, arguments: { command: "ls" } }, NOW) : null;
   return decide({ policy: { ...policy, intentRequired: false }, session, root: session, call: call(tool), now: NOW, builtin, v2 });
 }
 
-describe("evaluateV2", () => {
+describe("decideFromBundle", () => {
   test("a registered MCP tool under review requires approval, scoped to its server", () => {
-    const tools = [{ name: "read_note", qualifiedName: "mcp__Team Notes__read_note", server: "Team Notes", schemaHash: null, capabilities: [], reviewRequired: true }];
+    const tools = [{ name: "read_note", qualifiedName: "mcp__Team Notes__read_note", server: "Team Notes", schemaHash: null, capabilities: [], reviewRequired: true as const }];
     const agent = agentWith([], { tools });
     expect(run("Team_Notes_read_note", agent)).toMatchObject({ kind: "hold" });
     expect(run("other_read_note", agent)).toMatchObject({ kind: "allow" });
@@ -52,18 +52,18 @@ describe("evaluateV2", () => {
   });
 
   test("no active document means v2 does not apply, so the local policy decides", () => {
-    expect(evaluateV2(agentWith([]), { tool: "bash", arguments: {} }, NOW).enforced).toBeNull();
+    expect(decideFromBundle(agentWith([]), { tool: "bash", arguments: {} }, NOW).enforced).toBeNull();
   });
 
   test("the org-wide document is a floor an agent document cannot loosen", () => {
     const agent = agentWith([entry("workspace", "org", "active", { bash: "block" }), entry("opencode", "agent", "active", { bash: "allow" })]);
-    const out = evaluateV2(agent, { tool: "bash", arguments: {} }, NOW).enforced;
+    const out = decideFromBundle(agent, { tool: "bash", arguments: {} }, NOW).enforced;
     expect(out).toMatchObject({ verdict: "block", policy: { name: "workspace" } });
   });
 
   test("an agent document tightens the floor and is named as the decider", () => {
     const agent = agentWith([entry("workspace", "org", "active", { read: "allow" }), entry("opencode", "agent", "active", { bash: "block" })]);
-    expect(evaluateV2(agent, { tool: "bash", arguments: {} }, NOW).enforced).toMatchObject({ verdict: "block", policy: { name: "opencode" } });
+    expect(decideFromBundle(agent, { tool: "bash", arguments: {} }, NOW).enforced).toMatchObject({ verdict: "block", policy: { name: "opencode" } });
   });
 
   test("a workspace folder rule applies to direct reads and explicit shell file operands", () => {
@@ -71,7 +71,7 @@ describe("evaluateV2", () => {
     rule.document = v2Doc(rule.policyId, "org", { bash: "allow" }, ["private fixtures/**"]);
     const agent = agentWith([rule]);
     const workspace = "/work/project";
-    const check = (tool: string, args: Record<string, unknown>) => evaluateV2(agent, { tool, arguments: args, workspace }, NOW).enforced?.verdict;
+    const check = (tool: string, args: Record<string, unknown>) => decideFromBundle(agent, { tool, arguments: args, workspace }, NOW).enforced?.verdict;
     expect(check("read", { filePath: "/work/project/private fixtures/note.txt" })).toBe("block");
     expect(check("bash", { command: 'cat readme.md "private fixtures/note.txt"' })).toBe("block");
     expect(check("bash", { command: "cat public/note.txt" })).toBe("allow");
@@ -79,7 +79,7 @@ describe("evaluateV2", () => {
 
   test("a shadow document is reported but never enforced", () => {
     const agent = agentWith([entry("trial", "agent", "shadow", { bash: "block" })]);
-    const out = evaluateV2(agent, { tool: "bash", arguments: {} }, NOW);
+    const out = decideFromBundle(agent, { tool: "bash", arguments: {} }, NOW);
     expect(out.enforced).toBeNull();
     expect(out.shadow).toEqual([{ policy_id: "id-trial", policy_name: "trial", verdict: "block" }]);
   });
@@ -87,7 +87,7 @@ describe("evaluateV2", () => {
   test("a backend without policies[] falls back to the legacy agent policy", () => {
     const legacy = entry("legacy", "agent", "active", { bash: "block" });
     const agent = agentWith([], { policies: undefined, policy: { policyId: legacy.policyId, name: legacy.name, policyHash: legacy.policyHash, document: legacy.document } });
-    expect(evaluateV2(agent, { tool: "bash", arguments: {} }, NOW).enforced).toMatchObject({ verdict: "block", policy: { name: "legacy" } });
+    expect(decideFromBundle(agent, { tool: "bash", arguments: {} }, NOW).enforced).toMatchObject({ verdict: "block", policy: { name: "legacy" } });
   });
 });
 
@@ -109,7 +109,7 @@ describe("decide with a v2 bundle", () => {
   });
 
   test("a v2 hold without a plan reports the missing plan first, since approval is filed under it", () => {
-    const v2 = evaluateV2(agentWith([entry("Ask first", "agent", "active", { bash: "hold" })]), { tool: "bash", arguments: {} }, NOW);
+    const v2 = decideFromBundle(agentWith([entry("Ask first", "agent", "active", { bash: "hold" })]), { tool: "bash", arguments: {} }, NOW);
     const d = decide({ policy: { ...allowAll, intentRequired: true }, session, root: session, call: call("bash"), now: NOW, builtin, v2 });
     expect(d).toMatchObject({ kind: "deny", code: "intent_plan_missing", policy: { source: "default" } });
   });
@@ -141,7 +141,7 @@ describe("decide with a v2 bundle", () => {
 
 describe("source attribution", () => {
   test("a plan denial after a v2 allow is not credited to the v2 policy", () => {
-    const v2 = evaluateV2(agentWith([entry("Open", "agent", "active", { bash: "allow" })]), { tool: "bash", arguments: {} }, NOW);
+    const v2 = decideFromBundle(agentWith([entry("Open", "agent", "active", { bash: "allow" })]), { tool: "bash", arguments: {} }, NOW);
     const d = decide({ policy: { ...allowAll, intentRequired: true }, session, root: session, call: call("bash"), now: NOW, builtin, v2 });
     expect(d).toMatchObject({ kind: "deny", code: "intent_plan_missing", policy: { source: "default" } });
     const row = toAuditRow({ call: call("bash"), session, root: session, status: "blocked", decision: d, output: null, error: null, durationMs: 0, at: NOW });
@@ -155,13 +155,13 @@ describe("source attribution", () => {
 
   test("a shadow document that cannot be evaluated is dropped, not enforced", () => {
     const broken = entry("trial", "agent", "shadow", { bash: "block" });
-    const agent = agentWith([{ ...broken, document: { ...broken.document, statements: null } as never }]);
-    expect(evaluateV2(agent, { tool: "bash", arguments: {} }, NOW)).toEqual({ enforced: null, shadow: [] });
+    const agent = agentWith([{ ...broken, document: { ...(broken.document as object), statements: null } as never }]);
+    expect(decideFromBundle(agent, { tool: "bash", arguments: {} }, NOW)).toEqual({ enforced: null, shadow: [] });
   });
 
   test("member emails match regardless of case", () => {
     const agent = agentWith([entry("Open", "agent", "active", { bash: "allow" })], { members: [{ membershipId: "m1", email: "Alice@Corp.com" }] });
-    expect(() => evaluateV2(agent, { tool: "bash", arguments: {}, userEmail: "alice@corp.com" }, NOW)).not.toThrow();
+    expect(() => decideFromBundle(agent, { tool: "bash", arguments: {}, userEmail: "alice@corp.com" }, NOW)).not.toThrow();
   });
 });
 

@@ -32,6 +32,12 @@ function defaultBody(method: string, path: string, body: any, next: () => number
     };
   }
   if (route === "POST /iap/trust/reanchor" || route === "POST /iap/trust/revoke") return { success: true, trustId: `trust-${next()}` };
+  if (route === "GET /v1/policy/bundle") {
+    return {
+      orgId: "org-stub",
+      agents: [{ agentId: "armoropencode", name: "armoropencode", registeredName: null, registered: true, inactive: false, policy: null, policies: [], tools: [], members: [] }],
+    };
+  }
   if (route === "POST /v1/audit") return { written: Array.isArray(body?.rows) ? body.rows.length : 0, failures: [] };
   if (route === "POST /iap/audit/batch") return { written: Array.isArray(body?.rows) ? body.rows.length : 0, orphan: 0, failures: [] };
   if (route === "GET /observability/policy/lease")
