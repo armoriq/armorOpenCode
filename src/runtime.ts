@@ -6,19 +6,20 @@ import { capabilityOf, type Capability } from "./core/capability.ts";
 import { decide } from "./core/decide.ts";
 import { decideFromBundle, MCP_REVIEW_RULE, type V2Outcome } from "./core/v2-decision.ts";
 import { stepUsage, titleFromSession } from "./core/usage.ts";
-import { resolveHold } from "./io/backend-approval.ts";
 import { createCredentials, savedLogins, type Credentials } from "./io/credentials.ts";
+import { plugin, readyEdge } from "./io/edge.ts";
 import { loginCommand } from "./reach/login.ts";
 import { createAuditPump, type AuditPump } from "./pumps/audit.ts";
 import { createTracePump, type TracePump } from "./pumps/traces.ts";
 import { createUsagePump, type UsagePump } from "./pumps/usage.ts";
-import { createKeeper, type Keeper } from "./state/keeper.ts";
+import { AGENT_ID, createKeeper, type Keeper } from "./state/keeper.ts";
 import { createPolicyBundle, type BundleView, type PolicyBundle } from "./state/policy-bundle.ts";
 import { createOrgMode, orgModeForced, type OrgModeSource } from "./state/org-mode.ts";
 import { createPolicySource, type PolicySource } from "./state/policy-source.ts";
 import { createPosture, type LoginPosture } from "./state/posture.ts";
 import { createSessionStore, type SessionStore } from "./state/sessions.ts";
 import { OWN_TOOL_NAMES } from "./tools/intent.ts";
+import type { HoldAnswer } from "@armoriq/sdk-next/plugin";
 import type { AuditStatus, Decision, Log, Login, Mode, SessionID, StepTokens, ToolCall } from "./types.ts";
 
 export const ARMORIQ_DIR = process.env.ARMORIQ_HOME ?? path.join(homedir(), ".armoriq");
@@ -69,6 +70,12 @@ const outdatedHint = (update?: string) =>
   `this ArmorOpenCode is too old for ArmorIQ, so only read calls run until you update it.${update ? ` ${update}` : ""}`;
 
 const QUOTA_HINT = "the ArmorIQ organization has no active subscription or is over quota, so only read calls run.";
+
+const NO_TOKEN = {
+  too_large: "ArmorIQ cannot sign this session's plan because it is too large",
+  revoked: "this session's intent token was revoked",
+  no_plan: "this session has no intent plan to file the approval under",
+} as const;
 
 export const UNREACHABLE_HINT = "the ArmorIQ backend is unreachable, so only read calls run. Run `/armor status` to check it, then retry.";
 
@@ -196,32 +203,41 @@ export class Runtime {
     throw new GuardDenied(decision);
   }
 
-  // OpenCode has no approval prompt: a member approves the request in ArmorIQ and the model retries the call.
-  // Anything short of the backend's allow keeps the call stopped, as a hold so the plan stays usable.
   private async resolveV2Hold(login: Login, call: ToolCall, hold: Extract<Decision, { kind: "hold" }>, reviewTool?: { name: string; server: string }): Promise<Decision> {
     const { approvable, ...held } = hold;
-    const root = this.sessions.root(call.sessionId);
-    const token = root.token;
-    if (!root.plan || token?.status !== "active") {
-      return { ...held, reason: `${hold.reason}, but this session has no intent plan to file the approval under. Call register_intent_plan, then retry` };
-    }
     if (hold.ruleId === MCP_REVIEW_RULE && !reviewTool) return { ...held, reason: `${hold.reason}; the MCP tool identity is ambiguous` };
-    const outcome = await resolveHold(login, {
-      tool: reviewTool?.name ?? call.tool,
-      args: call.args,
-      planId: root.plan.id,
-      jwt: token.jwt,
-      ...(reviewTool ? { reviewServer: reviewTool.server } : {}),
-    });
-    switch (outcome.action) {
+    const edge = readyEdge(login);
+    if (!edge) return { ...held, reason: `${hold.reason}; ArmorIQ is not signed in, so no approval request can be filed` };
+    let answer: HoldAnswer;
+    try {
+      answer = await plugin().checkHeldCall(edge, this.keeper.storeFor(edge), this.sessions.root(call.sessionId).id, {
+        mcp: reviewTool?.server ?? AGENT_ID,
+        tool: reviewTool?.name ?? call.tool,
+        arguments: { ...call.args },
+        ...(login.email ? { userEmail: login.email } : {}),
+      });
+      if (answer.kind !== "no_token") this.posture.note(login, { status: answer.kind === "retry_later" ? 429 : 200 });
+    } catch (error) {
+      this.posture.note(login, error);
+      const why = (error instanceof Error ? error.message : String(error)).split(login.apiKey).join("[redacted]").slice(0, 200);
+      return { ...held, reason: `${hold.reason}; the ArmorIQ check failed (${why}). Retry later` };
+    }
+    const policy = hold.policy ? { policy: hold.policy } : {};
+    switch (answer.kind) {
       case "allow":
-        return { kind: "allow", stepIndex: approvable!.stepIndex, paramMismatch: approvable!.paramMismatch, ...(hold.policy ? { policy: hold.policy } : {}) };
+        return { kind: "allow", stepIndex: approvable!.stepIndex, paramMismatch: approvable!.paramMismatch, ...policy };
       case "block":
-        return { kind: "deny", code: "policy_v2_block", reason: outcome.reason, ruleId: hold.ruleId, ...(hold.policy ? { policy: hold.policy } : {}) };
-      default:
-        if ("requestId" in outcome) return { ...held, requestId: outcome.requestId };
-        this.log.warn("policy v2 hold could not be filed for approval", { tool: call.tool, error: outcome.error });
-        return { ...held, reason: `${hold.reason}; the approval request could not be filed (${outcome.error}). Retry later` };
+        return { kind: "deny", code: "policy_v2_block", reason: answer.reason || "blocked by ArmorIQ", ruleId: hold.ruleId, ...policy };
+      case "held":
+        if (answer.delegationId) return { ...held, requestId: answer.delegationId };
+        return { ...held, reason: `${hold.reason}; ArmorIQ did not file an approval request${answer.reason ? ` (${answer.reason})` : ""}. Retry later` };
+      case "retry_later":
+        return { ...held, reason: `${hold.reason}; ArmorIQ asked to wait ${Math.ceil(answer.retryAfterMs / 1000)} s. Retry the same call then` };
+      case "no_token":
+        if (answer.reason === "pending" || answer.reason === "expired") {
+          return { ...held, reason: `${hold.reason}; this plan's intent token is not ready yet. Retry the same call in a few seconds` };
+        }
+        return { kind: "deny", code: "intent_plan_missing", reason: `${hold.reason}, but ${NO_TOKEN[answer.reason]}. Call register_intent_plan, then retry`, ruleId: hold.ruleId, ...policy };
     }
   }
 

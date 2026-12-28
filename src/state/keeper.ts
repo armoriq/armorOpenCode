@@ -28,6 +28,7 @@ export interface Keeper extends Pump {
   revoke(login: Login, sessionId: SessionID, reason: string): Promise<Revoked>;
   ended(sessionId: SessionID): void;
   touch(sessionId: SessionID): void;
+  storeFor(edge: ReadyEdge): KeeperStore;
 }
 
 type Holding = Extract<SessionTokenState, { kind: "active" | "pending_reanchor" }>;
@@ -261,7 +262,9 @@ export function createKeeper(deps: {
       let prior: Holding | null = null;
       const wrote = await change(store, sessionId, (r) => {
         prior = holding(r.state) && now < r.state.token.expiresAt * 1000 ? r.state : null;
-        return { ...r, lastActivityAt: now, state: prior ? plugin().toPendingReanchor(prior, sdkPlan) : { kind: "pending", plan: sdkPlan, planHash, attempts: 0, nextAttemptAt: 0 } };
+        return prior
+          ? { ...r, lastActivityAt: now, state: plugin().toPendingReanchor(prior, sdkPlan) }
+          : { ...r, lastActivityAt: now, holdMemo: undefined, state: { kind: "pending", plan: sdkPlan, planHash, attempts: 0, nextAttemptAt: 0 } };
       });
       if (!wrote) return { kind: "pending", reason: "the session record is busy" };
       const keep = async (): Promise<boolean> => {
@@ -291,6 +294,8 @@ export function createKeeper(deps: {
     },
 
     revoke: (login, sessionId, reason) => revokeWith(login, sessionId, reason),
+
+    storeFor: storeOf,
 
     ended(sessionId) {
       const owner = mintedBy.get(sessionId) ?? deps.login();
