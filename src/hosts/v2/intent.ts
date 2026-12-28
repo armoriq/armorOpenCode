@@ -161,7 +161,7 @@ export async function registerIntent(ctx: IntentContext, host: ArmorHost): Promi
     host.userPrompt({ sessionId: sid(event.sessionID), messageId: event.messageID, text: event.prompt.text });
   });
 
-  await ctx.session.hook("context", (event) => {
-    if (host.systemDirective(sid(event.sessionID)) !== null) event.system.push({ type: "text", text: V2_INTENT_DIRECTIVE });
+  await ctx.session.hook("context", async (event) => {
+    if ((await host.systemDirective(sid(event.sessionID))) !== null) event.system.push({ type: "text", text: V2_INTENT_DIRECTIVE });
   });
 }

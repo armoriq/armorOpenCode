@@ -53,8 +53,8 @@ describe("ArmorHost over the runtime", () => {
   });
 
   test("the intent directive is offered only when enforcing", async () => {
-    expect((await recordingRuntime(login)).host.systemDirective(sid("s"))).toBe(INTENT_DIRECTIVE);
-    expect((await recordingRuntime(null)).host.systemDirective(sid("s"))).toBeNull();
+    expect(await (await recordingRuntime(login)).host.systemDirective(sid("s"))).toBe(INTENT_DIRECTIVE);
+    expect(await (await recordingRuntime(null)).host.systemDirective(sid("s"))).toBeNull();
   });
 
   test("a prompt is recorded, and an /armor prompt is also logged", async () => {
