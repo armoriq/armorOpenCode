@@ -1,5 +1,5 @@
-import { clientHeaders } from "@armoriq/sdk/dist/client_identity.js";
 import { CLIENT } from "./credentials.ts";
+import { plugin } from "./edge.ts";
 
 export type CallResult<T> =
   | { ok: true; value: T }
@@ -17,10 +17,10 @@ export type CallResult<T> =
       reason: string;
     };
 
-const CLIENT_HEADERS = clientHeaders(CLIENT);
+let clientHeaders: Record<string, string> | undefined;
 
 // Monitor-Aware tells the backend this build runs Monitor itself: it gets the real policy and mode, and its
 // audit rows keep the would_be verdict they carry.
 export function authHeaders(apiKey: string): Record<string, string> {
-  return { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}`, "X-API-Key": apiKey, ...CLIENT_HEADERS, "X-ArmorIQ-Monitor-Aware": "1" };
+  return { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}`, "X-API-Key": apiKey, ...(clientHeaders ??= plugin().clientHeaders(CLIENT)), "X-ArmorIQ-Monitor-Aware": "1" };
 }

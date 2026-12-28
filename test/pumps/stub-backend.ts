@@ -131,7 +131,7 @@ export function startStubBackend() {
     port: 0,
     async fetch(req) {
       const url = new URL(req.url);
-      if (req.method === "GET" && url.pathname === "/observability/policy/lease") {
+      if (req.method === "GET" && url.pathname === "/v1/telemetry/lease") {
         calls.lease += 1;
         if (!lease) return new Response("no", { status: 503 });
         return Response.json({ ...lease, expiresAt: new Date(Date.now() + 3600_000).toISOString() });

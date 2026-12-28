@@ -198,7 +198,7 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
       backend.reset();
       await scenario([plan("bash"), bash]);
       const seen = routes(backend);
-      for (const route of ["POST /v1/usage/stream", "POST /v1/usage/batch", "GET /observability/policy/lease", "POST /v1/traces"])
+      for (const route of ["POST /v1/usage/stream", "POST /v1/usage/batch", "GET /v1/telemetry/lease", "POST /v1/traces"])
         expect(seen).toContain(route);
       // The reachability probe (GET /auth/health) is the one call that deliberately carries no key.
       for (const r of backend.requests().filter((r) => r.path !== "/auth/health")) expect(r.authorization ?? "").toContain(TEST_API_KEY);

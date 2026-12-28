@@ -52,7 +52,7 @@ function defaultBody(method: string, path: string, body: any, next: () => number
   }
   if (route === "POST /v1/audit") return { written: Array.isArray(body?.rows) ? body.rows.length : 0, failures: [] };
   if (route === "POST /iap/audit/batch") return { written: Array.isArray(body?.rows) ? body.rows.length : 0, orphan: 0, failures: [] };
-  if (route === "GET /observability/policy/lease")
+  if (route === "GET /v1/telemetry/lease")
     return { captureMode: "metadata", revision: 1, expiresAt: new Date(Date.now() + 3600_000).toISOString() };
   if (route === "POST /v1/usage/stream") return { generation: uuid() };
   if (route === "POST /v1/usage/batch") {
