@@ -52,17 +52,18 @@ test("registration and reanchor count once each, while revocation and refresh pa
 const replies = [
   [true, "Intent recorded locally: 1 steps. ArmorIQ is not logged in, so calls are monitored, not enforced."],
   [true, "Intent registered: 1 steps. Token valid until 2100-01-01T00:00:00.000Z."],
-  [true, "Intent revised (revision 2): 1 steps. Token valid until 2100-01-01T00:00:00.000Z. Denied by policy: bash. Requires approval: edit."],
+  [true, "Intent revised (revision 2): 1 steps. Token valid until 2100-01-01T00:00:00.000Z."],
+  [true, "Intent registered: 1 steps. Token valid until 2100-01-01T00:00:00.000Z. Denied by policy: bash."],
   [false, "This is a subagent session. It inherits the plan registered by its parent session and cannot register its own. Continue within the parent plan."],
   [false, "A plan registration is already in progress for this session. Wait for it to finish."],
   [false, 'Plan revision rejected: a plan is already registered. Pass a "reason" explaining why the plan changed.'],
   [false, "Plan revision rejected: at most 2 revisions are allowed per user message. Continue with the current plan or ask the user how to proceed."],
   [false, "Plan rejected: goal: a one-line summary is required"],
   [false, "Plan rejected: step 1 uses bash, which the current policy forbids (rule deny-bash): bash is forbidden"],
-  [false, "Plan not registered: ArmorIQ could not issue an intent token (HTTP 503: offline). No plan is active, so side-effecting calls stay blocked. Try again shortly."],
-  [false, "Plan not registered: ArmorIQ could not issue an intent token (HTTP 503: offline). The previous plan is still in effect. Try again shortly."],
-  [false, "Plan not registered: the ArmorIQ API key was revoked (account_revoked). Tool calls are blocked until the user logs in again."],
-  [false, "Plan not registered: the ArmorIQ organization has no active subscription or is over quota (billing_blocked). Tool calls are blocked."],
+  [false, "Plan recorded, but ArmorIQ has not issued its intent token yet (InvalidTokenException: Token issuance failed: offline). The plugin keeps trying in the background; side-effecting calls stay blocked until the token arrives, so retry them shortly."],
+  [false, "Plan recorded, but ArmorIQ has not issued its intent token yet. The plugin keeps trying in the background; side-effecting calls stay blocked until the token arrives, so retry them shortly."],
+  [false, "Plan not registered: ArmorIQ refused the plan as too large. Register a shorter plan with fewer steps."],
+  [false, "Plan not registered: ArmorIQ refused this plan (Token issuance failed: Bad Request (HTTP 400, plan_format)), so no intent token was issued and side-effecting calls stay blocked. Correct the plan and call register_intent_plan again."],
   [false, "No registered plan to re-anchor. Call register_intent_plan first."],
   [false, "future unknown reply"],
 ] as const;
@@ -87,7 +88,7 @@ test("pinned reply families match the real intent tools", async () => {
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   expect(code, err).toBe(0);
   const observed = JSON.parse(out);
-  const keys = ["local", "minted", "revised", "child", "concurrent", "reason", "limit", "parse", "policy", "failure", "kept", "account_revoked", "billing_blocked", "empty"];
+  const keys = ["local", "minted", "revised", "denied", "child", "concurrent", "reason", "limit", "parse", "policy", "failure", "waiting", "large", "refused", "empty"];
   for (const [i, key] of keys.entries()) expect(observed[key]).toBe(replies[i]![1]);
 });
 

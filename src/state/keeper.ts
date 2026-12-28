@@ -17,8 +17,8 @@ const UPDATE_TRIES = 3;
 
 export type Registered =
   | { kind: "active"; token: ActiveToken }
-  | { kind: "too_large" }
-  | { kind: "refused"; reason: string }
+  | { kind: "too_large"; kept: boolean }
+  | { kind: "refused"; reason: string; kept: boolean }
   | { kind: "pending"; reason: string | null };
 export type Revoked = { ok: true; revoked: boolean } | { ok: false; reason: string };
 export const NOT_HELD = "this session holds no intent token";
@@ -260,15 +260,17 @@ export function createKeeper(deps: {
       const planHash = plugin().planHashOf(sdkPlan);
       const now = clock();
       failures.delete(sessionId);
-      const wrote = await change(store, sessionId, (r) => ({
-        ...r,
-        lastActivityAt: now,
-        state:
-          holding(r.state) && now < r.state.token.expiresAt * 1000
-            ? plugin().toPendingReanchor(r.state, sdkPlan)
-            : { kind: "pending", plan: sdkPlan, planHash, attempts: 0, nextAttemptAt: 0 },
-      }));
+      let prior: Holding | null = null;
+      const wrote = await change(store, sessionId, (r) => {
+        prior = holding(r.state) && now < r.state.token.expiresAt * 1000 ? r.state : null;
+        return { ...r, lastActivityAt: now, state: prior ? plugin().toPendingReanchor(prior, sdkPlan) : { kind: "pending", plan: sdkPlan, planHash, attempts: 0, nextAttemptAt: 0 } };
+      });
       if (!wrote) return { kind: "pending", reason: "the session record is busy" };
+      const keep = async (): Promise<boolean> => {
+        const back = prior as Holding | null;
+        if (!back || clock() >= back.token.expiresAt * 1000) return false;
+        return change(store, sessionId, (r) => (planHashIn(r.state) === plan.hash ? { ...r, state: { ...back, claim: undefined } } : null));
+      };
       void kick();
       const deadline = Date.now() + (deps.registerWaitMs ?? REGISTER_WAIT_MS);
       for (;;) {
@@ -279,11 +281,11 @@ export function createKeeper(deps: {
           adopt(login, edge, sessionId, record);
           return { kind: "active", token: tokenOf(state.token) };
         }
-        if (current && state?.kind === "too_large") return { kind: "too_large" };
+        if (current && state?.kind === "too_large") return { kind: "too_large", kept: await keep() };
         if (current && (state?.kind === "pending" || state?.kind === "pending_reanchor") && (state.attempts > 0 || record?.billing === "degraded")) {
           await Promise.race([ticking.get(sessionId), new Promise((r) => setTimeout(r, Math.max(0, deadline - Date.now())))]);
           const failed = failures.get(sessionId);
-          return failed?.refusal ? { kind: "refused", reason: failed.refusal } : { kind: "pending", reason: failed?.error ?? null };
+          return failed?.refusal ? { kind: "refused", reason: failed.refusal, kept: await keep() } : { kind: "pending", reason: failed?.error ?? null };
         }
         if (!current || Date.now() >= deadline) return { kind: "pending", reason: current ? null : "a newer plan replaced this one" };
         await new Promise((r) => setTimeout(r, POLL_MS));

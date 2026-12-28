@@ -27,7 +27,7 @@ describe("intent scenario against a logging stub backend", () => {
     open("A");
     const reply = await registerPlan(rt, ctx("A"), planArgs("bash"), "");
     expect(reply).toStartWith("Intent registered: 1 steps.");
-    expect(stub.paths()).toEqual(["/iap/sdk/token"]);
+    expect(stub.paths()).toEqual(["/v1/tokens"]);
     const sent = stub.requests[0]!.body;
     expect(sent.agent_id).toBe("opencode");
     expect(sent.user_id).toBe("user-1");
@@ -46,16 +46,16 @@ describe("intent scenario against a logging stub backend", () => {
     expect(stub.requests.length).toBe(before);
   });
 
-  test("revision with reason mints, reanchors from the old plan id, and audits a held row", async () => {
+  test("a revision with a reason re-anchors the session's token onto the new plan and audits a held row", async () => {
     rt.sessions.beginMessage(sid("A"), "m2");
     const before = stub.requests.length;
     const oldHash = rt.sessions.get(sid("A")).plan!.hash;
     const reply = await registerPlan(rt, ctx("A", "m2"), planArgs("bash", "write"), "need to write the report");
     expect(reply).toStartWith("Intent revised (revision 2): 2 steps.");
     const sent = stub.requests.slice(before);
-    expect(sent.map((r) => r.path)).toEqual(["/iap/sdk/token", "/iap/trust/reanchor"]);
-    expect(sent[1]!.body).toMatchObject({ planId: "plan-1", reason: "need to write the report", token: { signature: "sig-1" } });
-    expect(sent[1]!.body.newPlan.steps.map((s: any) => s.tool)).toEqual(["bash", "write"]);
+    expect(sent.map((r) => r.path)).toEqual(["/v1/trust/reanchor"]);
+    expect(sent[0]!.body).toMatchObject({ planId: "plan-1", token: "jwt-1" });
+    expect(sent[0]!.body.newPlan.steps.map((s: any) => s.tool)).toEqual(["bash", "write"]);
 
     const plan = rt.sessions.get(sid("A")).plan!;
     expect(rt.auditRows).toEqual([
@@ -64,9 +64,10 @@ describe("intent scenario against a logging stub backend", () => {
         session_id: "A",
         step_index: -1,
         tool: "register_intent_plan",
-        input: expect.objectContaining({ old_plan_id: "plan-1", old_plan_hash: oldHash, new_plan_hash: plan.hash, trust_id: "trust-reanchor" }),
+        input: expect.objectContaining({ old_plan_id: "plan-1", old_plan_hash: oldHash, new_plan_hash: plan.hash, reason: "need to write the report" }),
       }),
     ]);
+    expect(plan.id).toBe("plan-1");
     expect(callDecision("A", "write")).toEqual({ kind: "allow", stepIndex: 1, paramMismatch: false });
   });
 
@@ -90,7 +91,7 @@ describe("intent scenario against a logging stub backend", () => {
 
   test("slow backend (1.5 s): register waits then succeeds, and nothing is allowed off-plan meanwhile", async () => {
     open("C");
-    stub.queue("/iap/sdk/token", { delayMs: 1500 });
+    stub.queue("/v1/tokens", { delayMs: 1500 });
     const before = stub.requests.length;
     const started = Date.now();
     const pending = registerPlan(rt, ctx("C"), planArgs("bash"), "");
@@ -106,30 +107,43 @@ describe("intent scenario against a logging stub backend", () => {
     const reply = await pending;
     expect(Date.now() - started).toBeGreaterThanOrEqual(1400);
     expect(reply).toStartWith("Intent registered");
-    expect(stub.requests.slice(before).map((r) => r.path)).toEqual(["/iap/sdk/token"]);
+    expect(stub.requests.slice(before).map((r) => r.path)).toEqual(["/v1/tokens"]);
     expect(callDecision("C", "bash").kind).toBe("allow");
     expect(callDecision("C", "write")).toMatchObject({ kind: "deny", code: "intent_drift" });
   }, 10_000);
 
-  test("401 marks the session account_revoked", async () => {
+  test("a rejected key leaves the plan without a token and tells posture", async () => {
     open("D");
-    stub.queue("/iap/sdk/token", { status: 401, body: { message: "Invalid or expired API key" } });
-    const before = stub.requests.length;
+    stub.queue("/v1/tokens", { status: 401, body: { code: "key_rejected", message: "Invalid or expired API key" } });
     const reply = await registerPlan(rt, ctx("D"), planArgs("bash"), "");
-    expect(reply).toContain("account_revoked");
-    expect(stub.requests.length - before).toBe(1);
-    expect(rt.sessions.get(sid("D")).token).toEqual({ status: "refused", code: "account_revoked" });
-    expect(callDecision("D", "bash")).toMatchObject({ kind: "deny", code: "account_revoked" });
-    expect(rt.signedOut).toEqual([]);
+    expect(reply).toContain("has not issued its intent token yet (KeyRejectedError");
+    expect(reply).not.toContain("ak_test_intent");
+    expect(rt.notes.some((n) => (n as Error).name === "KeyRejectedError")).toBe(true);
+    expect(rt.sessions.get(sid("D")).token).toEqual({ status: "pending" });
+    expect(callDecision("D", "bash")).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
   });
 
-  test("402 marks the session billing_blocked", async () => {
+  test("a 400 from the token endpoint says ArmorIQ refused the plan and why, not that it is still issuing", async () => {
+    open("D2");
+    stub.queue("/v1/tokens", { status: 400, body: { error: "plan_format", path: "/version" } });
+    const reply = await registerPlan(rt, ctx("D2"), planArgs("bash"), "");
+    expect(reply).toStartWith("Plan not registered: ArmorIQ refused this plan (");
+    expect(reply).toContain("HTTP 400, plan_format");
+    expect(reply).not.toContain("keeps trying");
+    expect(reply).not.toContain("has not issued");
+    expect(rt.sessions.get(sid("D2")).plan).toBeNull();
+    const blocked = callDecision("D2", "bash");
+    expect(blocked).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
+    expect(blocked.kind === "deny" && blocked.reason).not.toContain("still issuing");
+  });
+
+  test("an exhausted quota leaves the plan without a token and tells posture", async () => {
     open("E");
-    stub.queue("/iap/sdk/token", { status: 402, body: { message: "quota exceeded" } });
+    stub.queue("/v1/tokens", { status: 402, body: { message: "quota exceeded" } });
     const reply = await registerPlan(rt, ctx("E"), planArgs("bash"), "");
-    expect(reply).toContain("billing_blocked");
-    expect(rt.sessions.get(sid("E")).token).toEqual({ status: "refused", code: "billing_blocked" });
-    expect(callDecision("E", "bash")).toMatchObject({ kind: "deny", code: "billing_blocked" });
+    expect(reply).toContain("QuotaExceededError");
+    expect(rt.notes.some((n) => (n as Error).name === "QuotaExceededError")).toBe(true);
+    expect(callDecision("E", "bash")).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
   });
 
   test("subagent session cannot register and is checked against the parent plan", async () => {
@@ -143,30 +157,30 @@ describe("intent scenario against a logging stub backend", () => {
     expect(callDecision("A.child", "apply_patch")).toMatchObject({ kind: "deny", code: "intent_drift" });
   });
 
-  test("5xx twice is an error after one retry and keeps the previous plan", async () => {
-    const prior = rt.sessions.get(sid("A")).plan;
+  test("a revision the backend keeps failing blocks calls until the token arrives", async () => {
     rt.sessions.beginMessage(sid("A"), "m5");
-    stub.queue("/iap/sdk/token", { status: 503 }, { status: 503 });
+    stub.queue("/v1/trust/reanchor", { status: 503 });
     const before = stub.requests.length;
     const reply = await registerPlan(rt, ctx("A", "m5"), planArgs("bash"), "shrink");
-    expect(reply).toContain("could not issue an intent token (HTTP 503");
-    expect(reply).toContain("previous plan is still in effect");
-    expect(stub.requests.slice(before).map((r) => r.path)).toEqual(["/iap/sdk/token", "/iap/sdk/token"]);
-    expect(rt.sessions.get(sid("A")).plan).toBe(prior);
-  });
-
-  test("a backend that never answers times out at 5 s, retries once, and keeps no plan", async () => {
-    open("F");
-    stub.queue("/iap/sdk/token", { delayMs: 7000 }, { delayMs: 7000 });
-    const started = Date.now();
-    const reply = await registerPlan(rt, ctx("F"), planArgs("bash"), "");
-    const took = Date.now() - started;
-    expect(reply).toContain("timed out after 5000 ms");
-    expect(took).toBeGreaterThanOrEqual(9900);
-    expect(took).toBeLessThan(11_500);
-    expect(rt.sessions.get(sid("F")).plan).toBeNull();
-    expect(callDecision("F", "bash")).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
+    expect(reply).toContain("has not issued its intent token yet");
+    expect(reply).toContain("keeps trying");
+    expect(stub.requests.slice(before).map((r) => r.path)).toEqual(["/v1/trust/reanchor"]);
+    expect(rt.sessions.get(sid("A")).plan!.steps.map((s) => s.tool)).toEqual(["bash"]);
+    expect(callDecision("A", "bash")).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
   }, 15_000);
+
+  test("a backend that never answers leaves the plan waiting for its token, and calls stay blocked", async () => {
+    const own = await fakeRuntime(stub.login());
+    own.sessions.open(sid("F"), null, own.mode());
+    stub.queue("/v1/tokens", { delayMs: 4000 });
+    const started = Date.now();
+    const reply = await registerPlan(own, ctx("F"), planArgs("bash"), "");
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(reply).toContain("has not issued its intent token yet.");
+    expect(own.sessions.get(sid("F")).token).toEqual({ status: "pending" });
+    expect(decide(own.sessions.get(sid("F")), own.sessions.root(sid("F")), { tool: "bash", args: {} })).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
+    await own.keeper.stop();
+  }, 10_000);
 
   test("a plan naming a tool the policy forbids is rejected before any request", async () => {
     open("G");
@@ -179,34 +193,37 @@ describe("intent scenario against a logging stub backend", () => {
     expect(rt.sessions.get(sid("G")).plan).toBeNull();
   });
 
-  test("policy_validation denied_tools and held_tools from the token are kept on the session", async () => {
+  test("policy_validation denied_tools from the token are kept on the session", async () => {
     open("J");
-    const exp = Date.now() / 1000 + 3600;
-    stub.queue("/iap/sdk/token", {
+    const exp = Date.now() + 3_600_000;
+    stub.queue("/v1/tokens", {
       body: {
         success: true,
+        jwt_token: "jwt-j",
         plan_id: "plan-j",
-        token: { signature: "s", issued_at: exp - 3600, expires_at: exp },
-        policy_validation: { allowed_tools: ["read"], denied_tools: ["bash"], held_tools: ["write"] },
+        plan_hash: "hash-j",
+        expires_at: new Date(exp).toISOString(),
+        policy_validation: { validated: true, allowed_tools: ["read"], denied_tools: ["bash"] },
       },
     });
     const reply = await registerPlan(rt, ctx("J"), planArgs("bash", "write"), "");
     expect(reply).toContain("Denied by policy: bash.");
-    expect(reply).toContain("Requires approval: write.");
     const t = rt.sessions.get(sid("J")).token;
-    expect(t?.status === "active" && [[...t.deniedTools], [...t.heldTools], t.expiresAt]).toEqual([["bash"], ["write"], Math.round(exp * 1000)]);
+    expect(t?.status === "active" && [[...t.deniedTools], t.jwt, t.expiresAt]).toEqual([["bash"], "jwt-j", exp]);
+    expect(rt.sessions.get(sid("J")).plan!.id).toBe("plan-j");
     expect(callDecision("J", "bash")).toMatchObject({ kind: "deny", code: "backend_denied_tool" });
   });
 
   test("an unvalidated plan check (org without an agent or policy) denies nothing", async () => {
     open("K");
     const exp = Date.now() / 1000 + 3600;
-    stub.queue("/iap/sdk/token", {
+    stub.queue("/v1/tokens", {
       body: {
         success: true,
+        jwt_token: "jwt-k",
         plan_id: "plan-k",
-        token: { signature: "s", issued_at: exp - 3600, expires_at: exp },
-        policy_validation: { validated: false, reason: "agent_unresolved", allowed_tools: [], denied_tools: ["bash"], held_tools: [] },
+        expires_at: new Date(exp * 1000).toISOString(),
+        policy_validation: { validated: false, reason: "agent_unresolved", allowed_tools: [], denied_tools: ["bash"] },
       },
     });
     await registerPlan(rt, ctx("K"), planArgs("bash"), "");
@@ -227,68 +244,115 @@ describe("intent scenario against a logging stub backend", () => {
     expect(rt.sessions.get(sid("I")).plan!.steps[0]!.tool).toBe("edit");
   });
 
-  test("trust_revoke sends the plan id with the token minted for it and clears the plan", async () => {
+  test("trust_revoke sends the token minted for the plan and clears the plan", async () => {
     const tools = intentTools(rt);
     const toolCtx = { ...ctx("H"), agent: "build", directory: "/", worktree: "/", abort: new AbortController().signal, metadata() {}, ask: async () => {} };
     const planId = rt.sessions.get(sid("H")).plan!.id;
-    const minted = `sig-${planId.slice("plan-".length)}`;
+    const minted = `jwt-${planId.slice("plan-".length)}`;
     const before = stub.requests.length;
     const reply = await tools.trust_revoke!.execute({ reason: "user said stop" } as any, toolCtx);
     expect(reply).toContain("revoked");
     expect(stub.requests.slice(before)).toEqual([
-      expect.objectContaining({ path: "/iap/trust/revoke", body: expect.objectContaining({ planId, reason: "user said stop", token: expect.objectContaining({ signature: minted }) }) }),
+      expect.objectContaining({ path: "/v1/trust/revoke", body: expect.objectContaining({ planId, reason: "user said stop", token: minted, cascade: true }) }),
     ]);
     expect(callDecision("H", "bash")).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
+    const after = stub.requests.length;
+    rt.keeper.kick();
+    await Bun.sleep(300);
+    expect(stub.requests.length).toBe(after);
   });
 
-  test("a revision when the session no longer holds the old plan's token mints without a reanchor", async () => {
+  test("a revision after the token expired mints a new token instead of re-anchoring the old one", async () => {
     open("N");
     rt.sessions.beginMessage(sid("N"), "n1");
+    stub.queue("/v1/tokens", {
+      body: { success: true, jwt_token: "jwt-n", plan_id: "plan-n", plan_hash: "h", expires_at: new Date(Date.now() - 1000).toISOString() },
+    });
     expect(await registerPlan(rt, ctx("N", "n1"), planArgs("bash"), "")).toStartWith("Intent registered");
-    rt.sessions.setPlan(sid("N"), rt.sessions.get(sid("N")).plan!, null);
     const before = stub.requests.length;
     expect(await registerPlan(rt, ctx("N", "n1"), planArgs("bash", "write"), "need to write")).toStartWith("Intent revised (revision 2)");
-    expect(stub.paths().slice(before)).toEqual(["/iap/sdk/token"]);
+    expect(stub.paths().slice(before)).toEqual(["/v1/tokens"]);
   });
 
-  test("trust_revoke without the plan's token sends nothing and keeps the plan", async () => {
+  test("trust_revoke while the token is still being issued stops the mint and sends nothing", async () => {
     open("M");
-    expect(await registerPlan(rt, ctx("M"), planArgs("bash"), "")).toStartWith("Intent registered");
-    const plan = rt.sessions.get(sid("M")).plan!;
-    rt.sessions.setPlan(sid("M"), plan, null);
+    stub.queue("/v1/tokens", { status: 503 }, { status: 503 }, { status: 503 });
+    expect(await registerPlan(rt, ctx("M"), planArgs("bash"), "")).toContain("has not issued its intent token yet");
+    rt.sessions.mirror(sid("M"), "plan-pending", { status: "pending" });
     const before = stub.requests.length;
     const reply = await intentTools(rt).trust_revoke!.execute({ reason: "stop" } as any, { ...ctx("M"), callID: "c" } as any);
-    expect(reply).toStartWith("Revoke failed: this session no longer holds the plan's intent token");
+    expect(reply).toStartWith("There was no intent token to revoke");
     expect(stub.requests.length).toBe(before);
-    expect(rt.sessions.get(sid("M")).plan).toBe(plan);
-  });
+    expect(rt.sessions.get(sid("M")).plan).toBeNull();
+  }, 15_000);
 
-  test("trust_revoke that the backend refuses reports the failure and keeps the plan", async () => {
+  test("trust_revoke before ArmorIQ issued the first token says there was none and sends nothing", async () => {
+    open("M2");
+    stub.queue("/v1/tokens", { status: 503 }, { status: 503 }, { status: 503 });
+    expect(await registerPlan(rt, ctx("M2"), planArgs("bash"), "")).toContain("has not issued its intent token yet");
+    expect(rt.sessions.get(sid("M2")).plan!.id).toBe("");
+    const before = stub.requests.length;
+    const reply = await intentTools(rt).trust_revoke!.execute({ reason: "stop" } as any, { ...ctx("M2"), callID: "c" } as any);
+    expect(reply).toStartWith("There was no intent token to revoke");
+    expect(reply).not.toContain("Intent token revoked");
+    expect(stub.requests.length).toBe(before);
+    expect(rt.sessions.get(sid("M2")).plan).toBeNull();
+  }, 15_000);
+
+  test("trust_revoke that the backend refuses reports the failure and keeps the plan and its token", async () => {
     open("Q");
     expect(await registerPlan(rt, ctx("Q"), planArgs("bash"), "")).toStartWith("Intent registered");
     const plan = rt.sessions.get(sid("Q")).plan!;
-    stub.queue("/iap/trust/revoke", { status: 404, body: { message: "Plan not found" } });
+    stub.queue("/v1/trust/revoke", { status: 404, body: { message: "Plan not found" } });
     const reply = await intentTools(rt).trust_revoke!.execute({ reason: "stop" } as any, { ...ctx("Q"), callID: "c" } as any);
     expect(reply).toStartWith("Revoke failed:");
     expect(rt.sessions.get(sid("Q")).plan).toBe(plan);
+    expect(callDecision("Q", "bash").kind).toBe("allow");
   });
 
-  test("a revision whose mint fails does not use up one of the message's revisions", async () => {
+  test("a revision whose token never arrives does not use up one of the message's revisions", async () => {
     open("R");
     rt.sessions.beginMessage(sid("R"), "r1");
     expect(await registerPlan(rt, ctx("R", "r1"), planArgs("bash"), "")).toStartWith("Intent registered");
-    stub.queue("/iap/sdk/token", { status: 503 }, { status: 503 });
-    expect(await registerPlan(rt, ctx("R", "r1"), planArgs("bash", "write"), "first try")).toContain("could not issue an intent token");
-    expect(await registerPlan(rt, ctx("R", "r1"), planArgs("bash", "write"), "retry")).toStartWith("Intent revised (revision 2)");
-    expect(await registerPlan(rt, ctx("R", "r1"), planArgs("bash", "write", "edit"), "more")).toStartWith("Intent revised (revision 3)");
-  });
+    stub.queue("/v1/trust/reanchor", { status: 503 });
+    expect(await registerPlan(rt, ctx("R", "r1"), planArgs("bash", "write"), "first try")).toContain("has not issued its intent token yet");
+    expect(rt.sessions.get(sid("R")).revisionsThisMessage).toBe(0);
+  }, 15_000);
+
+  test("a revision ArmorIQ refuses keeps the previous plan and its token in effect", async () => {
+    open("S");
+    rt.sessions.beginMessage(sid("S"), "s1");
+    expect(await registerPlan(rt, ctx("S", "s1"), planArgs("bash"), "")).toStartWith("Intent registered");
+    const kept = rt.sessions.get(sid("S"));
+    const [plan, token] = [kept.plan!, kept.token];
+    stub.queue("/v1/trust/reanchor", { status: 400, body: { error: "plan_format" } });
+    stub.queue("/v1/tokens", { status: 400, body: { error: "plan_format" } });
+    const before = stub.requests.length;
+    const pending = registerPlan(rt, ctx("S", "s1"), planArgs("bash", "write"), "need to write");
+    await Bun.sleep(300);
+    rt.keeper.kick();
+    const reply = await pending;
+    expect(stub.paths().slice(before)).toEqual(["/v1/trust/reanchor", "/v1/tokens"]);
+    expect(reply).toStartWith("Plan revision not accepted: ArmorIQ refused the revised plan (");
+    expect(reply).toContain("The previous plan is still in effect.");
+    expect(rt.sessions.get(sid("S")).plan).toEqual(plan);
+    expect(rt.sessions.get(sid("S")).token).toEqual(token);
+    expect(rt.sessions.get(sid("S")).revisionsThisMessage).toBe(0);
+    expect(callDecision("S", "bash")).toEqual({ kind: "allow", stepIndex: 0, paramMismatch: false });
+    expect(callDecision("S", "write")).toMatchObject({ kind: "deny", code: "intent_drift" });
+    const after = stub.requests.length;
+    rt.keeper.kick();
+    await Bun.sleep(300);
+    expect(stub.requests.length).toBe(after);
+    expect(rt.sessions.get(sid("S")).token).toEqual(token);
+  }, 15_000);
 
   test("the token request carries the OpenCode session id as the plan's context id", async () => {
     const id = "ses_3b1f2c9a8ffeQ1xZr7KpLm2Vn4";
     open(id);
     const before = stub.requests.length;
     expect(await registerPlan(rt, ctx(id), planArgs("bash"), "")).toStartWith("Intent registered");
-    expect(stub.requests.slice(before).map((r) => [r.path, r.body.context_id])).toEqual([["/iap/sdk/token", id]]);
+    expect(stub.requests.slice(before).map((r) => [r.path, r.body.context_id])).toEqual([["/v1/tokens", id]]);
   });
 
   test("trust_reanchor in a subagent says the parent's plan applies instead of asking it to register one", async () => {

@@ -31,7 +31,19 @@ function defaultBody(method: string, path: string, body: any, next: () => number
       policy_validation: { denied_tools: [], held_tools: [] },
     };
   }
+  if (route === "POST /v1/tokens") {
+    const n = next();
+    return {
+      success: true,
+      jwt_token: `jwt-${n}`,
+      plan_id: `plan-${n}`,
+      plan_hash: `hash-${n}`,
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      policy_validation: { validated: true, allowed_tools: [], denied_tools: [] },
+    };
+  }
   if (route === "POST /iap/trust/reanchor" || route === "POST /iap/trust/revoke") return { success: true, trustId: `trust-${next()}` };
+  if (route === "POST /v1/trust/reanchor" || route === "POST /v1/trust/revoke") return { trustId: `trust-${next()}`, delta: "d" };
   if (route === "GET /v1/policy/bundle") {
     return {
       orgId: "org-stub",

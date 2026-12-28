@@ -1,7 +1,7 @@
 import { parsePlan } from "../core/intent.ts";
-import { mintToken, reanchor, revoke } from "../io/backend-intent.ts";
 import type { Runtime } from "../runtime.ts";
-import type { AuditRow, Login, Plan, Session, SessionID, Token } from "../types.ts";
+import { NOT_HELD } from "../state/keeper.ts";
+import type { ActiveToken, AuditRow, Login, Plan, Session, SessionID } from "../types.ts";
 
 export const OWN_TOOL_NAMES: readonly string[] = ["register_intent_plan", "policy_read", "trust_reanchor", "trust_revoke"];
 
@@ -47,7 +47,6 @@ export async function registerPlan(rt: Runtime, ctx: PlanContext, raw: unknown, 
   const session = sessionFor(rt, id);
   const st = stateFor(rt);
   const previous = session.plan;
-  const previousToken = session.token;
   // A plan recorded while logged out was never minted, so replacing it is a first registration.
   const revising = previous !== null && previous.id !== "" ? previous : null;
   const refusal = registrationRefusal(rt, session, revising, reason);
@@ -65,7 +64,7 @@ export async function registerPlan(rt: Runtime, ctx: PlanContext, raw: unknown, 
   }
   st.registering.add(id);
   try {
-    return await mintPlan(rt, login, session, parsed.plan, previous, revising, previousToken, reason);
+    return await mintPlan(rt, login, session, parsed.plan, revising, reason);
   } finally {
     st.registering.delete(id);
   }
@@ -95,54 +94,38 @@ function forbiddenStep(rt: Runtime, id: SessionID, draft: Omit<Plan, "id">): str
   return null;
 }
 
-async function mintPlan(
-  rt: Runtime,
-  login: Login,
-  session: Session,
-  draft: Omit<Plan, "id">,
-  previous: Plan | null,
-  revising: Plan | null,
-  previousToken: Token | null,
-  reason: string,
-): Promise<string> {
-  const minted = await mintToken(login, draft, session.id);
-  rt.posture.noteLegacy(login, minted);
-  if (!minted.ok) {
-    if (minted.relogin) rt.credentials.markRelogin(minted.reason);
-    const kept = previous ? " The previous plan is still in effect." : " No plan is active, so side-effecting calls stay blocked.";
-    return `Plan not registered: ArmorIQ could not issue an intent token (${minted.reason}).${kept} Try again shortly.`;
+async function mintPlan(rt: Runtime, login: Login, session: Session, draft: Omit<Plan, "id">, revising: Plan | null, reason: string): Promise<string> {
+  const pending: Plan = { ...draft, id: revising?.id ?? "" };
+  const previous = { token: session.token, cursor: session.stepCursor };
+  rt.sessions.setPlan(session.id, pending, { status: "pending" });
+  if (revising) recordRevision(rt, login, session, revising, pending, reason);
+  const registered = await rt.keeper.register(login, session.id, pending);
+  if (revising && (registered.kind === "too_large" || registered.kind === "refused") && registered.kept) {
+    rt.sessions.setPlan(session.id, revising, previous.token);
+    if (previous.cursor > 0) rt.sessions.advance(session.id, previous.cursor - 1);
+    const why = registered.kind === "refused" ? `(${registered.reason})` : "as too large";
+    return `Plan revision not accepted: ArmorIQ refused the revised plan ${why}. The previous plan is still in effect. Continue within it, or correct the revision and call register_intent_plan again.`;
   }
-  const { token, planId } = minted.value;
-  if (token.status === "refused") {
-    rt.sessions.setToken(session.id, token);
-    return token.code === "account_revoked"
-      ? "Plan not registered: the ArmorIQ API key was revoked (account_revoked). Tool calls are blocked until the user logs in again."
-      : "Plan not registered: the ArmorIQ organization has no active subscription or is over quota (billing_blocked). Tool calls are blocked.";
+  if (registered.kind === "too_large") {
+    rt.sessions.clearPlan(session.id);
+    return "Plan not registered: ArmorIQ refused the plan as too large. Register a shorter plan with fewer steps.";
   }
-  const plan: Plan = { ...draft, id: planId };
-  rt.sessions.setPlan(session.id, plan, token);
-  if (revising) {
-    rt.sessions.noteRevision(session.id);
-    await recordRevision(rt, session, revising, previousToken, plan, reason);
+  if (registered.kind === "refused") {
+    await rt.keeper.revoke(login, session.id, "ArmorIQ refused the plan");
+    rt.sessions.clearPlan(session.id);
+    return `Plan not registered: ArmorIQ refused this plan (${registered.reason}), so no intent token was issued and side-effecting calls stay blocked. Correct the plan and call register_intent_plan again.`;
   }
-  return describeRegistered(plan, token, revising !== null);
+  if (registered.kind === "pending") {
+    const why = registered.reason ? ` (${registered.reason})` : "";
+    return `Plan recorded, but ArmorIQ has not issued its intent token yet${why}. The plugin keeps trying in the background; side-effecting calls stay blocked until the token arrives, so retry them shortly.`;
+  }
+  if (revising) rt.sessions.noteRevision(session.id);
+  return describeRegistered(rt.sessions.get(session.id).plan ?? pending, registered.token, revising !== null);
 }
 
-async function recordRevision(rt: Runtime, session: Session, previous: Plan, previousToken: Token | null, plan: Plan, reason: string): Promise<void> {
-  const login = rt.login();
-  if (!login) return;
-  let trustId: string | null = null;
-  if (previous.id && previousToken?.status === "active") {
-    const { id: _id, ...unminted } = plan;
-    const r = await reanchor(login, previous.id, previousToken.intent, unminted, reason);
-    rt.posture.noteLegacy(login, r);
-    if (r.ok) trustId = r.value.trustId;
-    else rt.log.warn("reanchor failed", { sessionID: session.id, reason: r.reason });
-  } else if (previous.id) {
-    rt.log.warn("reanchor skipped: the session holds no intent token for the previous plan", { sessionID: session.id, planId: previous.id });
-  }
+function recordRevision(rt: Runtime, login: Login, session: Session, previous: Plan, plan: Plan, reason: string): void {
   const row: AuditRow = {
-    plan_id: plan.id || undefined,
+    plan_id: previous.id || undefined,
     session_id: session.id,
     user_id: login.userId,
     step_index: -1,
@@ -154,7 +137,6 @@ async function recordRevision(rt: Runtime, session: Session, previous: Plan, pre
       old_plan_hash: previous.hash,
       new_plan_hash: plan.hash,
       revision: plan.revision,
-      ...(trustId ? { trust_id: trustId } : {}),
     },
     status: "held",
     error_message: `plan_revision: ${reason.slice(0, 500)}`,
@@ -179,17 +161,15 @@ export async function revokeCurrent(rt: Runtime, id: SessionID, reason: string):
   if (!session.plan) return "No registered plan to revoke.";
   if (!reason.trim()) return 'Revoke rejected: pass a "reason".';
   const login = rt.login();
-  if (login && session.plan.id) {
-    const token = session.token;
-    if (token?.status !== "active") {
-      return "Revoke failed: this session no longer holds the plan's intent token, so ArmorIQ cannot revoke it. The plan is still registered; register a new plan to replace it.";
-    }
-    const r = await revoke(login, session.plan.id, token.intent, reason);
-    rt.posture.noteLegacy(login, r);
-    if (!r.ok) return `Revoke failed: ${r.reason}. The plan is still registered.`;
+  if (!login) {
+    rt.sessions.clearPlan(id);
+    return "The plan is cleared. ArmorIQ is not signed in, so there was no intent token to revoke.";
   }
+  const r = await rt.keeper.revoke(login, id, reason);
+  if (!r.ok && r.reason !== NOT_HELD) return `Revoke failed: ${r.reason}. The plan is still registered; register a new plan to replace it.`;
   rt.sessions.clearPlan(id);
-  return "Intent token revoked. Side-effecting calls are blocked until a new plan is registered.";
+  if (r.ok && r.revoked) return "Intent token revoked. Side-effecting calls are blocked until a new plan is registered.";
+  return "There was no intent token to revoke: ArmorIQ had not issued one for this plan. The plan is cleared, and side-effecting calls are blocked until a new plan is registered.";
 }
 
 export function policyRead(rt: Runtime, id: SessionID, toolName?: string): string {
@@ -200,18 +180,13 @@ export function policyRead(rt: Runtime, id: SessionID, toolName?: string): strin
     lines.push(`${toolName}: ${v.effect}${v.ruleId ? ` (rule ${v.ruleId})` : ""}${v.reason ? `: ${v.reason}` : ""}`);
   }
   const t = rt.sessions.has(id) ? rt.sessions.root(id).token : null;
-  if (t?.status === "active") {
-    if (t.deniedTools.size) lines.push(`Denied by backend: ${[...t.deniedTools].join(", ")}`);
-    if (t.heldTools.size) lines.push(`Held for approval by backend: ${[...t.heldTools].join(", ")}`);
-  }
+  if (t?.status === "active" && t.deniedTools.size) lines.push(`Denied by backend: ${[...t.deniedTools].join(", ")}`);
   return lines.join("\n");
 }
 
-function describeRegistered(plan: Plan, token: Token, isRevision: boolean): string {
-  const expiry = token.status === "active" ? ` Token valid until ${new Date(token.expiresAt).toISOString()}.` : "";
-  const denied = token.status === "active" && token.deniedTools.size ? ` Denied by policy: ${[...token.deniedTools].join(", ")}.` : "";
-  const held = token.status === "active" && token.heldTools.size ? ` Requires approval: ${[...token.heldTools].join(", ")}.` : "";
-  return `Intent ${isRevision ? `revised (revision ${plan.revision})` : "registered"}: ${plan.steps.length} steps.${expiry}${denied}${held}`;
+function describeRegistered(plan: Plan, token: ActiveToken, isRevision: boolean): string {
+  const denied = token.deniedTools.size ? ` Denied by policy: ${[...token.deniedTools].join(", ")}.` : "";
+  return `Intent ${isRevision ? `revised (revision ${plan.revision})` : "registered"}: ${plan.steps.length} steps. Token valid until ${new Date(token.expiresAt).toISOString()}.${denied}`;
 }
 
 function sessionFor(rt: Runtime, id: string): Session {

@@ -1,50 +1,46 @@
-import { mock } from "bun:test";
-import { allowAllPolicy, fakeRuntime, planArgs } from "../support/intent-harness.ts";
+import { allowAllPolicy, fakeRuntime, planArgs, startStubBackend } from "../support/intent-harness.ts";
 import type { SessionID } from "../../src/types.ts";
 
-// Keep backend stubbing in a child process, so it cannot alter other tests or fetch.
-const backend = await import("../../src/io/backend-intent.ts");
-let result: any;
-mock.module("../../src/io/backend-intent.ts", () => ({ ...backend,
-  mintToken: () => result,
-  reanchor: async () => ({ ok: true, value: { trustId: "trust" } }),
-}));
+const stub = startStubBackend();
+const minted = (denied: string[] = []) => ({
+  body: { success: true, jwt_token: "jwt", plan_id: "p", plan_hash: "h", expires_at: "2100-01-01T00:00:00.000Z", policy_validation: { validated: true, allowed_tools: [], denied_tools: denied } },
+});
 const { hostFor } = await import("../../src/host.ts");
 const rt = await fakeRuntime(null);
 const h = hostFor(rt, rt.log);
 const call = { sessionId: "s" as SessionID, messageId: "m", callId: null };
+const on = (id: string) => ({ ...call, sessionId: id as SessionID });
 const observed: Record<string, string> = {};
 observed.local = await h.ownTools.registerIntentPlan(call, planArgs("bash"), "");
 observed.parse = await h.ownTools.registerIntentPlan(call, {}, "");
 rt.setPolicy(allowAllPolicy(["bash"]));
 observed.policy = await h.ownTools.registerIntentPlan(call, planArgs("bash"), "");
 rt.sessions.open("child" as SessionID, call.sessionId, "monitor");
-observed.child = await h.ownTools.registerIntentPlan({ ...call, sessionId: "child" as SessionID }, {}, "");
-observed.empty = await h.ownTools.reanchor({ ...call, sessionId: "empty" as SessionID }, {}, "");
+observed.child = await h.ownTools.registerIntentPlan(on("child"), {}, "");
+observed.empty = await h.ownTools.reanchor(on("empty"), {}, "");
 rt.setPolicy(allowAllPolicy());
 rt.sessions.clearPlan(call.sessionId);
-rt.setLogin({ backend: "https://api.armoriq.ai", apiKey: "ak_test", userId: "", orgId: "", email: "", deviceId: "", deviceName: "" });
-const token = (denied: string[] = [], held: string[] = []) => ({ ok: true, value: { planId: "p", token: { status: "active", jwt: "test", intent: {}, expiresAt: 4102444800000, deniedTools: new Set(denied), heldTools: new Set(held) } } });
-result = token();
+rt.setLogin(stub.login());
+stub.queue("/v1/tokens", minted());
 observed.minted = await h.ownTools.registerIntentPlan(call, planArgs("bash"), "");
 observed.reason = await h.ownTools.registerIntentPlan(call, planArgs("bash"), "");
-result = token(["bash"], ["edit"]);
 observed.revised = await h.ownTools.reanchor(call, planArgs("edit"), "change");
 rt.sessions.noteRevision(call.sessionId);
 observed.limit = await h.ownTools.registerIntentPlan(call, planArgs("bash"), "change");
-for (const code of ["account_revoked", "billing_blocked"]) {
-  result = { ok: true, value: { planId: "", token: { status: "refused", code } } };
-  observed[code] = await h.ownTools.registerIntentPlan({ ...call, sessionId: code as SessionID }, planArgs("bash"), "");
-}
-result = { ok: false, reason: "HTTP 503: offline" };
-observed.failure = await h.ownTools.registerIntentPlan({ ...call, sessionId: "failed" as SessionID }, planArgs("bash"), "");
-let finish!: (value: unknown) => void;
-result = new Promise(resolve => { finish = resolve; });
-const concurrent = { ...call, sessionId: "concurrent" as SessionID };
+stub.queue("/v1/tokens", minted(["bash"]));
+observed.denied = await h.ownTools.registerIntentPlan(on("denied"), planArgs("bash"), "");
+stub.queue("/v1/tokens", { status: 413, body: { message: "plan too large" } });
+observed.large = await h.ownTools.registerIntentPlan(on("large"), planArgs("bash"), "");
+stub.queue("/v1/tokens", { status: 200, body: { success: false, message: "offline" } });
+observed.failure = await h.ownTools.registerIntentPlan(on("failed"), planArgs("bash"), "");
+stub.queue("/v1/tokens", { status: 400, body: { error: "plan_format", path: "/version" } });
+observed.refused = await h.ownTools.registerIntentPlan(on("refused"), planArgs("bash"), "");
+stub.queue("/v1/tokens", { delayMs: 3000 });
+const concurrent = on("concurrent");
 const pending = h.ownTools.registerIntentPlan(concurrent, planArgs("bash"), "");
+await Bun.sleep(50);
 observed.concurrent = await h.ownTools.registerIntentPlan(concurrent, planArgs("bash"), "");
-finish(token());
-await pending;
-result = { ok: false, reason: "HTTP 503: offline" };
-observed.kept = await h.ownTools.registerIntentPlan(concurrent, planArgs("bash"), "change");
+observed.waiting = await pending;
+await rt.keeper.stop();
+stub.stop();
 console.log(JSON.stringify(observed));

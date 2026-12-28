@@ -10,17 +10,16 @@ import { resolveHold } from "./io/backend-approval.ts";
 import { createCredentials, savedLogins, type Credentials } from "./io/credentials.ts";
 import { loginCommand } from "./reach/login.ts";
 import { createAuditPump, type AuditPump } from "./pumps/audit.ts";
-import { createTokenPump } from "./pumps/token.ts";
 import { createTracePump, type TracePump } from "./pumps/traces.ts";
 import { createUsagePump, type UsagePump } from "./pumps/usage.ts";
+import { createKeeper, type Keeper } from "./state/keeper.ts";
 import { createPolicyBundle, type BundleView, type PolicyBundle } from "./state/policy-bundle.ts";
 import { createOrgMode, orgModeForced, type OrgModeSource } from "./state/org-mode.ts";
 import { createPolicySource, type PolicySource } from "./state/policy-source.ts";
 import { createPosture, type LoginPosture } from "./state/posture.ts";
 import { createSessionStore, type SessionStore } from "./state/sessions.ts";
 import { OWN_TOOL_NAMES } from "./tools/intent.ts";
-import type { CallResult } from "./io/backend-audit.ts";
-import type { AuditStatus, Decision, Log, Login, Mode, Pump, SessionID, StepTokens, ToolCall } from "./types.ts";
+import type { AuditStatus, Decision, Log, Login, Mode, SessionID, StepTokens, ToolCall } from "./types.ts";
 
 export const ARMORIQ_DIR = process.env.ARMORIQ_HOME ?? path.join(homedir(), ".armoriq");
 export const DATA_DIR = path.join(ARMORIQ_DIR, "armoropencode");
@@ -69,6 +68,8 @@ const loginRequired = (refused: Login) =>
 const outdatedHint = (update?: string) =>
   `this ArmorOpenCode is too old for ArmorIQ, so only read calls run until you update it.${update ? ` ${update}` : ""}`;
 
+const QUOTA_HINT = "the ArmorIQ organization has no active subscription or is over quota, so only read calls run.";
+
 export const UNREACHABLE_HINT = "the ArmorIQ backend is unreachable, so only read calls run. Run `/armor status` to check it, then retry.";
 
 export class Runtime {
@@ -78,7 +79,7 @@ export class Runtime {
   readonly audit: AuditPump;
   readonly usage: UsagePump;
   readonly traces: TracePump;
-  readonly tokens: Pump & { revoke(sessionId: string): void };
+  readonly keeper: Keeper;
   readonly credentials: Credentials;
   readonly posture: LoginPosture;
   readonly org: OrgModeSource;
@@ -99,7 +100,6 @@ export class Runtime {
       onRecovered: () => this.audit.retryNow(),
     });
     const note = (outcome: unknown) => this.posture.note(this.credentials.current(), outcome);
-    const report = (result: CallResult<unknown>) => this.posture.noteLegacy(this.credentials.current(), result);
     this.policy = createPolicySource(path.join(DATA_DIR, "policy.json"), log);
     this.org = createOrgMode(path.join(DATA_DIR, "org-mode.json"), log);
     this.bundle = createPolicyBundle({ log, login: () => this.login(), dataDir: DATA_DIR, enabled: V2_ENABLED, report: note });
@@ -108,9 +108,9 @@ export class Runtime {
     this.audit = createAuditPump({ dataDir: DATA_DIR, login, savedLogins, log, report: (login, outcome) => this.posture.note(login, outcome) });
     this.usage = createUsagePump({ dataDir: DATA_DIR, login, log });
     this.traces = createTracePump({ login, log });
-    this.tokens = createTokenPump({ sessions: this.sessions, login, log, report });
+    this.keeper = createKeeper({ dataDir: DATA_DIR, sessions: this.sessions, login, posture: this.posture, log });
     this.builtin = { armoriqDir: ARMORIQ_DIR, ownTools: new Set(OWN_TOOL_NAMES), shadowedTools: this.shadowedTools };
-    for (const pump of [this.audit, this.usage, this.traces, this.tokens]) pump.start();
+    for (const pump of [this.audit, this.usage, this.traces, this.keeper]) pump.start();
   }
 
   login(): Login | null {
@@ -141,6 +141,7 @@ export class Runtime {
     await this.orgReady.get(call.sessionId);
     const now = Date.now();
     const session = this.ensureSession(call.sessionId);
+    this.keeper.touch(this.sessions.root(call.sessionId).id);
     const capability = capabilityOf(call.tool, this.builtin.ownTools);
     const login = this.login();
     // Workspace Monitor: every check runs and nothing is stopped, so no outage check and no approval request.
@@ -169,6 +170,7 @@ export class Runtime {
     if (login && !orgMonitor && capability !== "read" && waitsOnBackend(decision)) {
       if (unreachable) decision = { kind: "deny", code: "backend_unreachable", reason: UNREACHABLE_HINT, ruleId: null };
       else if (posture?.kind === "outdated") decision = { kind: "deny", code: "client_outdated", reason: outdatedHint(posture.update), ruleId: null };
+      else if (posture?.kind === "quota_exhausted") decision = { kind: "deny", code: "billing_blocked", reason: QUOTA_HINT, ruleId: null };
       else if (posture?.kind === "misconfigured") decision = { kind: "deny", code: "misconfigured", reason: posture.message, ruleId: null };
     }
     if (bundle && !orgMonitor && decision.kind !== "deny" && capability !== "read" && !this.builtin.ownTools.has(call.tool)) {
@@ -281,7 +283,7 @@ export class Runtime {
   }
 
   deleted(id: SessionID): void {
-    this.tokens.revoke(id);
+    this.keeper.ended(id);
     this.orgReady.delete(id);
     this.sessions.close(id);
     this.audit.kick();
@@ -291,7 +293,7 @@ export class Runtime {
     this.policy.stop();
     this.bundle.stop();
     this.credentials.stop();
-    await Promise.allSettled([this.audit.stop(), this.usage.stop(), this.traces.stop(), this.tokens.stop(), this.sessions.flush()]);
+    await Promise.allSettled([this.audit.stop(), this.usage.stop(), this.traces.stop(), this.keeper.stop(), this.sessions.flush()]);
   }
 
   private ensureSession(id: SessionID) {

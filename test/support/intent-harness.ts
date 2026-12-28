@@ -41,19 +41,19 @@ export function startStubBackend() {
   const queued = new Map<string, StubReply[]>();
   let planSeq = 0;
   const routes: Record<string, () => Response> = {
-    "/iap/sdk/token": () => {
+    "/v1/tokens": () => {
       planSeq += 1;
       return Response.json({
         success: true,
+        jwt_token: `jwt-${planSeq}`,
         plan_id: `plan-${planSeq}`,
         plan_hash: `hash-${planSeq}`,
-        intent_reference: `ref-${planSeq}`,
-        token: { signature: `sig-${planSeq}`, issued_at: Date.now() / 1000, expires_at: Date.now() / 1000 + 3600 },
-        policy_validation: { allowed_tools: [], denied_tools: [], held_tools: [] },
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        policy_validation: { validated: true, allowed_tools: [], denied_tools: [] },
       });
     },
-    "/iap/trust/reanchor": () => Response.json({ trustId: "trust-reanchor", delta: { payload: { from_hash: "a", to_hash: "b" } } }),
-    "/iap/trust/revoke": () => Response.json({ trustId: "trust-revoke", delta: {} }),
+    "/v1/trust/reanchor": () => Response.json({ trustId: "trust-reanchor", delta: "d" }),
+    "/v1/trust/revoke": () => Response.json({ trustId: "trust-revoke", delta: "d" }),
   };
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -94,11 +94,12 @@ async function replyWith(reply: StubReply): Promise<Response | null> {
   return reply.body ? Response.json(reply.body, { status: reply.status ?? 200 }) : null;
 }
 
-export type FakeRuntime = Runtime & { auditRows: unknown[]; warnings: string[]; signedOut: string[]; setLogin(l: Login | null): void; setPolicy(p: CompiledPolicy): void; setBundle(agent: BundleAgent | undefined | null): void };
+export type FakeRuntime = Runtime & { auditRows: unknown[]; notes: unknown[]; warnings: string[]; signedOut: string[]; setLogin(l: Login | null): void; setPolicy(p: CompiledPolicy): void; setBundle(agent: BundleAgent | undefined | null): void };
 
 // Only the Runtime members the intent tools and /armor touch.
 export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()): Promise<FakeRuntime> {
   const { createSessionStore } = await import("../../src/state/sessions.ts");
+  const { createKeeper } = await import("../../src/state/keeper.ts");
   let current = login;
   let pol = policy;
   let bundleAgent: BundleAgent | undefined | null = undefined;
@@ -108,8 +109,12 @@ export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()
   const warnings: string[] = [];
   const signedOut: string[] = [];
   const log = { info() {}, warn: (m: string) => void warnings.push(m), error: (m: string) => void warnings.push(m) };
+  const sessions = createSessionStore(mkdtempSync(path.join(tmpdir(), "aoc-sessions-")), mode);
+  const notes: unknown[] = [];
+  const posture = { of: () => ({ kind: "ok" }), note: (_login: unknown, outcome: unknown) => void notes.push(outcome) };
   const rt = {
-    sessions: createSessionStore(mkdtempSync(path.join(tmpdir(), "aoc-sessions-")), mode),
+    sessions,
+    keeper: createKeeper({ dataDir: mkdtempSync(path.join(tmpdir(), "aoc-keeper-")), sessions, login: () => current, posture: posture as never, log, tickMs: 3_600_000, registerWaitMs: 2_000 }),
     policy: { current: () => pol, stop() {} },
     bundle: {
       current: async () => bundleView(),
@@ -119,7 +124,7 @@ export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()
     },
     audit: { enqueue: (row: unknown) => void auditRows.push(row) },
     credentials: { current: () => current, markRelogin() {}, stop() {} },
-    posture: { of: () => ({ kind: "ok" }), note() {}, noteLegacy() {} },
+    posture,
     shadowedTools: new Set<string>(),
     // These tests cover Block; workspace Monitor has its own (org-monitor.test.ts).
     org: { current: () => ({ mode: "enforce", notices: false }), known: () => true, refresh: async () => {} },
@@ -131,6 +136,7 @@ export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()
     refused: () => null,
     mode,
     auditRows,
+    notes,
     warnings,
     signedOut,
     setLogin: (l: Login | null) => {

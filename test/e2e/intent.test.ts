@@ -95,7 +95,7 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
       expect(resultFor(results, "bash")[0]?.content).toContain("f1.txt");
       expect(resultFor(results, "write")[0]?.content).toContain("ArmorIQ blocked this call [intent_drift]");
 
-      const mints = backend.requests().filter((r) => r.path === "/iap/sdk/token");
+      const mints = backend.requests().filter((r) => r.path === "/v1/tokens");
       expect(mints).toHaveLength(1);
       expect((mints[0]?.body as any).plan.steps[0]).toMatchObject({
         tool: "bash",
@@ -127,7 +127,7 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
       expect(resultFor(results, "bash")[0]?.content).toContain("f1.txt");
       expect(resultFor(results, "write")[0]?.content).not.toContain("ArmorIQ");
       expect(routes(backend)).toContain("GET /policies/profiles/active");
-      expect(routes(backend)).not.toContain("POST /iap/sdk/token");
+      expect(routes(backend)).not.toContain("POST /v1/tokens");
       expect(routes(backend)).not.toContain("POST /iap/sdk/enforce");
       const rows = backend.requests().filter((r) => r.path === "/v1/audit").flatMap((r: any) => r.body.rows);
       expect(rows.map((r: any) => [r.tool, r.status, r.would_be ?? null, r.would_be_code ?? null])).toEqual([
@@ -144,34 +144,36 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
       backend.reset();
       const { results } = await scenario([bash]);
       expect(resultFor(results, "bash")[0]?.content).toContain("[intent_plan_missing]");
-      expect(routes(backend)).not.toContain("POST /iap/sdk/token");
+      expect(routes(backend)).not.toContain("POST /v1/tokens");
     },
     TIMEOUT,
   );
 
   test(
-    "a revision in the same message reanchors with the model's reason",
+    "a revision in the same message re-anchors the token, and the model's reason is audited",
     async () => {
       backend.reset();
       const revised = { ...plan("bash", "write"), args: { ...plan("bash", "write").args, reason: "also need to write the summary" } };
       const { results } = await scenario([plan("bash"), revised, write]);
       expect(resultFor(results, "write")[0]?.content).not.toContain("ArmorIQ blocked");
-      const reanchor = backend.requests().filter((r) => r.path === "/iap/trust/reanchor");
+      const reanchor = backend.requests().filter((r) => r.path === "/v1/trust/reanchor");
       expect(reanchor).toHaveLength(1);
-      expect(JSON.stringify(reanchor[0]?.body)).toContain("also need to write the summary");
+      expect((reanchor[0]?.body as any).token).toBe("jwt-1");
+      const rows = backend.requests().filter((r) => r.path === "/v1/audit").flatMap((r: any) => r.body.rows);
+      expect(rows.find((r: any) => r.action === "plan_revision")?.input?.reason).toBe("also need to write the summary");
     },
     TIMEOUT,
   );
 
-  for (const [status, code] of [
-    [401, "account_revoked"],
-    [402, "billing_blocked"],
+  for (const [status, body, code] of [
+    [401, { code: "key_rejected", message: "Unauthorized" }, "login_required"],
+    [402, { message: "quota exceeded" }, "billing_blocked"],
   ] as const) {
     test(
       `${status} from the token endpoint blocks calls as ${code}`,
       async () => {
         backend.reset();
-        backend.on("POST /iap/sdk/token", { status });
+        backend.on("POST /v1/tokens", { status, body });
         const { results } = await scenario([plan("bash"), bash]);
         expect(resultFor(results, "bash")[0]?.content).toContain(`[${code}]`);
       },
@@ -180,10 +182,10 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
   }
 
   test(
-    "a 3 s backend still mints inside the 5 s bound",
+    "a 3 s backend still mints before register_intent_plan returns",
     async () => {
       backend.reset();
-      backend.on("POST /iap/sdk/token", { delayMs: 3000 });
+      backend.on("POST /v1/tokens", { delayMs: 3000 });
       const { results } = await scenario([plan("bash"), bash]);
       expect(resultFor(results, "bash")[0]?.content).toContain("f1.txt");
     },
