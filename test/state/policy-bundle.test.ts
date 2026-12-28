@@ -75,6 +75,7 @@ describe("policy bundle through the SDK bundle store", () => {
     standIn!.answer("policyBundle", () => ({ status: 200, body: { orgId: "o" } }));
     expect(await b.current(me)).toEqual({ status: "missing", writesBlocked: false });
     expect(b.view(me)).toEqual({ status: "missing", writesBlocked: false });
+    expect(b.peek(me)).toEqual({ status: "missing", writesBlocked: false });
     expect(await b.current(me)).toEqual({ status: "missing", writesBlocked: false });
   });
 

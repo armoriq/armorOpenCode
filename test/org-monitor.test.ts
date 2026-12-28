@@ -19,13 +19,11 @@ const sid = "ses_monitor" as SessionID;
 let rt: FakeRuntime;
 let host: ArmorHost;
 let org: OrgMode;
-let postureChecks: number;
 const notices: string[] = [];
 
 beforeEach(async () => {
   stub.requests.length = 0;
   notices.length = 0;
-  postureChecks = 0;
   org = { mode: "shadow", notices: false };
   const r: any = await fakeRuntime(stub.login(), permit);
   Object.setPrototypeOf(r, Runtime.prototype);
@@ -35,7 +33,7 @@ beforeEach(async () => {
     noticeListeners: new Set(),
     traces: { record() {} },
     org: { current: () => org, known: () => true, refresh: async () => {} },
-    posture: { check: async () => (postureChecks++, "unreachable"), warm() {}, report() {}, seen: () => null },
+    posture: { of: () => ({ kind: "unreachable", since: 0 }), note() {} },
     builtin: { armoriqDir: "/home/u/.armoriq", ownTools: new Set(OWN_TOOL_NAMES), shadowedTools: r.shadowedTools },
   });
   delete r.mode;
@@ -66,7 +64,6 @@ describe("workspace Monitor on OpenCode", () => {
     ]);
     expect(rows()[0]!.would_be_reason).toContain('"Floor" blocks bash');
     expect(stub.paths()).toEqual([]);
-    expect(postureChecks).toBe(0);
     expect(notices).toEqual([]);
   });
 

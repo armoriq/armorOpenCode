@@ -7,20 +7,19 @@ import { decide } from "./core/decide.ts";
 import { decideFromBundle, MCP_REVIEW_RULE, type V2Outcome } from "./core/v2-decision.ts";
 import { stepUsage, titleFromSession } from "./core/usage.ts";
 import { resolveHold } from "./io/backend-approval.ts";
-import { probeBackend } from "./io/backend-health.ts";
 import { createCredentials, savedLogins, type Credentials } from "./io/credentials.ts";
-import { legacyResult } from "./io/edge.ts";
 import { loginCommand } from "./reach/login.ts";
 import { createAuditPump, type AuditPump } from "./pumps/audit.ts";
 import { createTokenPump } from "./pumps/token.ts";
 import { createTracePump, type TracePump } from "./pumps/traces.ts";
 import { createUsagePump, type UsagePump } from "./pumps/usage.ts";
-import { createBackendPosture, type BackendPosture } from "./state/backend-posture.ts";
 import { createPolicyBundle, type BundleView, type PolicyBundle } from "./state/policy-bundle.ts";
 import { createOrgMode, orgModeForced, type OrgModeSource } from "./state/org-mode.ts";
 import { createPolicySource, type PolicySource } from "./state/policy-source.ts";
+import { createPosture, type LoginPosture } from "./state/posture.ts";
 import { createSessionStore, type SessionStore } from "./state/sessions.ts";
 import { OWN_TOOL_NAMES } from "./tools/intent.ts";
+import type { CallResult } from "./io/backend-audit.ts";
 import type { AuditStatus, Decision, Log, Login, Mode, Pump, SessionID, StepTokens, ToolCall } from "./types.ts";
 
 export const ARMORIQ_DIR = process.env.ARMORIQ_HOME ?? path.join(homedir(), ".armoriq");
@@ -67,6 +66,9 @@ export const BUNDLE_HINT = "the ArmorIQ workspace policy could not be loaded, so
 const loginRequired = (refused: Login) =>
   `ArmorIQ rejected the saved API key, so only read calls run. Run \`${loginCommand(refused.backend)}\` to sign in again, then retry.`;
 
+const outdatedHint = (update?: string) =>
+  `this ArmorOpenCode is too old for ArmorIQ, so only read calls run until you update it.${update ? ` ${update}` : ""}`;
+
 export const UNREACHABLE_HINT = "the ArmorIQ backend is unreachable, so only read calls run. Run `/armor status` to check it, then retry.";
 
 export class Runtime {
@@ -78,7 +80,7 @@ export class Runtime {
   readonly traces: TracePump;
   readonly tokens: Pump & { revoke(sessionId: string): void };
   readonly credentials: Credentials;
-  readonly posture: BackendPosture;
+  readonly posture: LoginPosture;
   readonly org: OrgModeSource;
   private readonly noticeListeners = new Set<NoticeListener>();
   readonly shadowedTools = new Set<string>();
@@ -90,30 +92,20 @@ export class Runtime {
 
   constructor(readonly log: Log, backend?: string) {
     this.credentials = createCredentials(log, { backend });
-    this.posture = createBackendPosture({
-      probe: probeBackend,
+    this.posture = createPosture({
+      dataDir: DATA_DIR,
       log,
-      onUnauthorized: (reason) => this.credentials.markSignedOut(reason),
+      onRelogin: (login) => this.credentials.markRelogin("relogin_required", login),
       onRecovered: () => this.audit.retryNow(),
     });
-    const report = this.posture.report;
+    const note = (outcome: unknown) => this.posture.note(this.credentials.current(), outcome);
+    const report = (result: CallResult<unknown>) => this.posture.noteLegacy(this.credentials.current(), result);
     this.policy = createPolicySource(path.join(DATA_DIR, "policy.json"), log);
-    this.org = createOrgMode(path.join(DATA_DIR, "org-mode.json"), log, undefined, (reason, refused) => {
-      if (this.login()?.apiKey === refused.apiKey) this.credentials.markSignedOut(reason);
-    });
-    this.bundle = createPolicyBundle({ log, login: () => this.login(), dataDir: DATA_DIR, enabled: V2_ENABLED, report: (outcome) => report(legacyResult(outcome)) });
+    this.org = createOrgMode(path.join(DATA_DIR, "org-mode.json"), log);
+    this.bundle = createPolicyBundle({ log, login: () => this.login(), dataDir: DATA_DIR, enabled: V2_ENABLED, report: note });
     this.sessions = createSessionStore(path.join(DATA_DIR, "sessions"), () => this.mode());
     const login = () => this.login();
-    this.audit = createAuditPump({
-      dataDir: DATA_DIR,
-      login,
-      savedLogins,
-      log,
-      report: (from, outcome) => {
-        const current = this.credentials.current();
-        if (current && current.backend === from.backend && current.apiKey === from.apiKey) report(legacyResult(outcome));
-      },
-    });
+    this.audit = createAuditPump({ dataDir: DATA_DIR, login, savedLogins, log, report: (login, outcome) => this.posture.note(login, outcome) });
     this.usage = createUsagePump({ dataDir: DATA_DIR, login, log });
     this.traces = createTracePump({ login, log });
     this.tokens = createTokenPump({ sessions: this.sessions, login, log, report });
@@ -122,7 +114,13 @@ export class Runtime {
   }
 
   login(): Login | null {
-    return this.credentials.current();
+    const login = this.credentials.current();
+    return login && this.posture.of(login).kind === "key_rejected" ? null : login;
+  }
+
+  refused(): Login | null {
+    const login = this.credentials.current();
+    return login && this.posture.of(login).kind === "key_rejected" ? login : null;
   }
 
   // Signed in, the workspace picks the mode on the Tools Monitor page; signed out is always monitor.
@@ -147,7 +145,8 @@ export class Runtime {
     const login = this.login();
     // Workspace Monitor: every check runs and nothing is stopped, so no outage check and no approval request.
     const orgMonitor = login !== null && session.mode === "monitor";
-    const bundle = login && V2_ENABLED ? await this.bundle.current(login) : null;
+    const settled = capability === "read" || this.builtin.ownTools.has(call.tool) || this.policy.current().evaluate(call).effect === "forbid";
+    const bundle = login && V2_ENABLED ? (settled ? this.bundle.peek(login) : await this.bundle.current(login)) : null;
     let decision: Decision;
     let v2: V2Outcome | null = null;
     try {
@@ -165,11 +164,12 @@ export class Runtime {
       this.log.error("decide failed", { error: String(error), tool: call.tool });
       decision = { kind: "deny", code: "internal_error", reason: "guard error", ruleId: null };
     }
-    if (login && !orgMonitor && waitsOnBackend(decision)) {
-      if (capability === "read") this.posture.warm(login);
-      else if ((await this.posture.check(login)) === "unreachable") {
-        decision = { kind: "deny", code: "backend_unreachable", reason: UNREACHABLE_HINT, ruleId: null };
-      }
+    const posture = login ? this.posture.of(login) : null;
+    const unreachable = bundle ? bundle.writesBlocked : posture?.kind === "unreachable";
+    if (login && !orgMonitor && capability !== "read" && waitsOnBackend(decision)) {
+      if (unreachable) decision = { kind: "deny", code: "backend_unreachable", reason: UNREACHABLE_HINT, ruleId: null };
+      else if (posture?.kind === "outdated") decision = { kind: "deny", code: "client_outdated", reason: outdatedHint(posture.update), ruleId: null };
+      else if (posture?.kind === "misconfigured") decision = { kind: "deny", code: "misconfigured", reason: posture.message, ruleId: null };
     }
     if (bundle && !orgMonitor && decision.kind !== "deny" && capability !== "read" && !this.builtin.ownTools.has(call.tool)) {
       if (bundle.writesBlocked) decision = { kind: "deny", code: "backend_unreachable", reason: UNREACHABLE_HINT, ruleId: null };
@@ -179,7 +179,7 @@ export class Runtime {
     this.traces.record({ kind: "decision", call, decision, at: now });
 
     if (orgMonitor && decision.kind !== "allow" && this.org.current(login).notices) this.notice(call.sessionId, monitorNote(decision));
-    const refused = login ? null : this.credentials.refused();
+    const refused = login ? null : this.refused();
     if (refused && (decision.kind === "hold" || (decision.kind === "allow" && capability !== "read"))) {
       decision = { kind: "deny", code: "login_required", reason: loginRequired(refused), ruleId: null };
     }

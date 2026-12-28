@@ -106,7 +106,7 @@ async function mintPlan(
   reason: string,
 ): Promise<string> {
   const minted = await mintToken(login, draft, session.id);
-  rt.posture.report(minted);
+  rt.posture.noteLegacy(login, minted);
   if (!minted.ok) {
     if (minted.relogin) rt.credentials.markRelogin(minted.reason);
     const kept = previous ? " The previous plan is still in effect." : " No plan is active, so side-effecting calls stay blocked.";
@@ -135,7 +135,7 @@ async function recordRevision(rt: Runtime, session: Session, previous: Plan, pre
   if (previous.id && previousToken?.status === "active") {
     const { id: _id, ...unminted } = plan;
     const r = await reanchor(login, previous.id, previousToken.intent, unminted, reason);
-    rt.posture.report(r);
+    rt.posture.noteLegacy(login, r);
     if (r.ok) trustId = r.value.trustId;
     else rt.log.warn("reanchor failed", { sessionID: session.id, reason: r.reason });
   } else if (previous.id) {
@@ -185,7 +185,7 @@ export async function revokeCurrent(rt: Runtime, id: SessionID, reason: string):
       return "Revoke failed: this session no longer holds the plan's intent token, so ArmorIQ cannot revoke it. The plan is still registered; register a new plan to replace it.";
     }
     const r = await revoke(login, session.plan.id, token.intent, reason);
-    rt.posture.report(r);
+    rt.posture.noteLegacy(login, r);
     if (!r.ok) return `Revoke failed: ${r.reason}. The plan is still registered.`;
   }
   rt.sessions.clearPlan(id);

@@ -15,10 +15,7 @@ const DIR_POLL_MS = 10_000;
 
 export interface Credentials {
   current(): Login | null;
-  markRelogin(reason: string): void;
-  // The backend answered 401: current() is null (local-only mode) until the saved key changes.
-  markSignedOut(reason: string): void;
-  refused(): Login | null;
+  markRelogin(reason: string, target?: Login): void;
   stop(): void;
 }
 
@@ -93,7 +90,6 @@ export function createCredentials(
   let debounce: ReturnType<typeof setTimeout> | undefined;
   let poll: ReturnType<typeof setInterval> | undefined;
   const warned = new Set<string>();
-  let refusedKey: string | null = null;
 
   function load(): Login | null {
     try {
@@ -159,17 +155,10 @@ export function createCredentials(
   if (!startWatch()) startPolling();
 
   return {
-    current: () => (login && login.apiKey !== refusedKey ? login : null),
-    refused: () => (login && login.apiKey === refusedKey ? login : null),
+    current: () => login,
 
-    markSignedOut(reason) {
-      if (!login || login.apiKey === refusedKey) return;
-      refusedKey = login.apiKey;
-      log.warn("ArmorIQ rejected the API key (401); only read calls run until you sign in again", { reason });
-    },
-
-    markRelogin(reason) {
-      const current = login;
+    markRelogin(reason, target) {
+      const current = target ?? login;
       if (!current) return;
       const binding = createHash("sha256").update(`${current.backend}\n${current.apiKey}`).digest("hex").slice(0, 16);
       if (!warned.has(binding)) {

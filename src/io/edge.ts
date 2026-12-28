@@ -1,19 +1,13 @@
-import { createRequire } from "node:module";
-import type * as PluginModule from "@armoriq/sdk-next/plugin";
+import * as PluginModule from "@armoriq/sdk-next/plugin";
 import type { Login } from "../types.ts";
-import type { CallResult } from "./backend-audit.ts";
 import { CLIENT } from "./credentials.ts";
 
 export type Plugin = typeof PluginModule;
 export type PluginEdge = PluginModule.PluginEdge;
 export type ReadyEdge = Extract<PluginEdge, { kind: "ready" }>;
 
-const require = createRequire(import.meta.url);
-let loaded: Plugin | undefined;
-
 export function plugin(): Plugin {
-  loaded ??= require("@armoriq/sdk-next/plugin") as Plugin;
-  return loaded;
+  return PluginModule;
 }
 
 const edges = new Map<string, PluginEdge>();
@@ -50,17 +44,4 @@ export function edgeFor(login: Login | null): PluginEdge {
 export function readyEdge(login: Login | null): ReadyEdge | null {
   const edge = edgeFor(login);
   return edge.kind === "ready" ? edge : null;
-}
-
-export function legacyResult(outcome: unknown): CallResult<unknown> {
-  if (!(outcome instanceof Error)) {
-    const status = (outcome as { status?: unknown } | null)?.status;
-    return typeof status === "number" && status >= 200 && status < 300
-      ? { ok: true, value: undefined }
-      : { ok: false, retryable: true, ...(typeof status === "number" ? { status } : {}), reason: `HTTP ${String(status)}` };
-  }
-  const reason = `${outcome.name}: ${outcome.message}`;
-  if (outcome.name === "KeyRejectedError") return { ok: false, retryable: false, unauthorized: true, status: 401, reason };
-  if (outcome.name === "EdgeUnavailableError") return { ok: false, retryable: true, unreachable: true, reason };
-  return { ok: false, retryable: false, reason };
 }
