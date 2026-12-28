@@ -1,10 +1,11 @@
-import type { UsageCallResult } from "@armoriq/sdk";
+import type { UsageCallResult } from "@armoriq/sdk-next/plugin";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { entriesDigest, hourKey, type SessionTitle, type UsageCallSession, type UsageSnapshot } from "../core/usage.ts";
 import type { Login, StepUsage } from "../types.ts";
-import { CLIENT, PRODUCT } from "./credentials.ts";
+import { PRODUCT } from "./credentials.ts";
+import { plugin, readyEdge, type ReadyEdge } from "./edge.ts";
 import { withLock } from "./shared-lock.ts";
 
 export type UsageBatch = {
@@ -27,21 +28,42 @@ export interface UsageClient {
 
 export const isFenced = (r: UsageResult<unknown>) => !r.ok && r.status === 409 && /generation/i.test(r.reason);
 
-// The SDK import costs 130-175 ms, so it is loaded only here, from a pump, never from a hook.
-export async function createUsageClient(login: Login): Promise<UsageClient> {
-  const sdk = await import("@armoriq/sdk");
-  const client = new sdk.ArmorIQClient({ apiKey: login.apiKey, backendEndpoint: login.backend, product: PRODUCT, client: CLIENT });
-  const result = <T>(r: UsageCallResult<T>): UsageResult<T> =>
-    r.ok
-      ? { ok: true, value: r.value }
-      : {
-          ok: false,
-          ...(r.status === undefined ? {} : { status: r.status }),
-          retryable: r.retryable,
-          ...(r.retryAfterMs === undefined ? {} : { retryAfterMs: r.retryAfterMs }),
-          reason: r.reason,
-          ...(r.reloginRequired ? { relogin: true } : {}),
-        };
+const saysLogin = (response: { status: number; data?: unknown }) =>
+  response.status < 400 || (response.status === 403 && (response.data as { error?: unknown } | null)?.error === "relogin_required");
+
+function reporting(edge: ReadyEdge, report: (outcome: unknown) => void): ReadyEdge {
+  return {
+    ...edge,
+    request: (...args: Parameters<ReadyEdge["request"]>) =>
+      edge.request(...args).then(
+        (response) => {
+          if (saysLogin(response)) report(response);
+          return response;
+        },
+        (error: unknown) => {
+          if ((error as Error | null)?.name !== "EdgeUnavailableError") report(error);
+          throw error;
+        },
+      ),
+  };
+}
+
+const result = <T>(r: UsageCallResult<T>): UsageResult<T> =>
+  r.ok
+    ? { ok: true, value: r.value }
+    : {
+        ok: false,
+        ...(r.status === undefined ? {} : { status: r.status }),
+        retryable: r.retryable,
+        ...(r.retryAfterMs === undefined ? {} : { retryAfterMs: r.retryAfterMs }),
+        reason: r.reason,
+        ...(r.reloginRequired ? { relogin: true } : {}),
+      };
+
+export function createUsageClient(login: Login, report: (login: Login, outcome: unknown) => void = () => {}): UsageClient | null {
+  const edge = readyEdge(login);
+  if (!edge) return null;
+  const client = plugin().usageClient(reporting(edge, (outcome) => report(login, outcome)), login.apiKey);
   return {
     initialize: async () => result(await client.initializeUsageStream()),
     send: async (batch) => result(await client.recordTokenUsageBatch(batch)),

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { startStandIn, type StandInAnswer } from "@armoriq/sdk-next/plugin/testing";
 import type { Login, TokenUsageEntry } from "../../src/types.ts";
 
 // Mirrors conmap-auto dev src/dashboard/usage-stream.store.ts: generation fence, batch receipts, per-hour revisions.
@@ -6,108 +7,82 @@ type Stored = { revision: number; digest: string; entries: TokenUsageEntry[] };
 
 export type Span = { name: string; traceId: string; spanId: string; parentSpanId: string | null; attributes: Record<string, unknown> };
 
-export function startStubBackend() {
+const testLogin = (backend: string, overrides: Partial<Login>): Login => ({
+  backend,
+  apiKey: "ak_test_stubstubstubstubstub",
+  userId: "00000000-0000-4000-8000-000000000001",
+  orgId: "00000000-0000-4000-8000-000000000002",
+  email: "dev@example.com",
+  deviceId: "device-1",
+  deviceName: "test-host",
+  ...overrides,
+});
+
+export async function startUsageBackend() {
+  const standIn = await startStandIn();
   let generation = randomUUID();
   let snapshots = new Map<string, Stored>();
   let receipts = new Map<string, string>();
   let records = new Map<string, any>();
   const sentRecords: string[][] = [];
   const sentTitles: { sessionId: string; title: string; titleSource: string; titleUpdatedAt: string }[] = [];
-  const calls = { initialize: 0, batches: 0, conflicts: [] as string[], reset: 0, lease: 0, traces: 0, other: [] as string[] };
+  const calls = { initialize: 0, batches: 0, conflicts: [] as string[] };
   const accepted: { sessionId: string; hour: string; revision: number; digest: string }[] = [];
   let failNext: { status: number; body: unknown } | null = null;
-  let lease: Record<string, unknown> | null = { captureMode: "metadata", revision: 1 };
-  const spans: Span[] = [];
 
   const digest = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
-  const conflict = (message: string) => {
+  const conflict = (message: string): StandInAnswer => {
     calls.conflicts.push(message);
-    return Response.json({ statusCode: 409, message, error: "Conflict" }, { status: 409 });
+    return { status: 409, body: { statusCode: 409, message, error: "Conflict" } };
   };
 
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(req) {
-      const url = new URL(req.url);
-      if (req.method === "POST" && url.pathname === "/dashboard/token-usage/stream") {
-        calls.initialize += 1;
-        return Response.json({ generation });
+  standIn.answer("usageStream", () => {
+    calls.initialize += 1;
+    return { status: 200, body: { generation } };
+  });
+  standIn.answer("usageBatch", (req): StandInAnswer => {
+    calls.batches += 1;
+    const batch = req.body as any;
+    if (failNext) {
+      const f = failNext;
+      failNext = null;
+      return { status: f.status, body: f.body };
+    }
+    if (batch.generation !== generation) return conflict("Usage stream generation changed");
+    const payload = digest([batch.snapshots, batch.calls ?? []]);
+    const prior = receipts.get(batch.batchId);
+    if (prior && prior !== payload) return conflict("Batch ID was used with another payload");
+    const results = [];
+    for (const s of batch.snapshots) {
+      const key = `${s.sessionId}|${s.usageDate}|${s.usageHour}`;
+      const old = snapshots.get(key);
+      const d = digest(s.entries);
+      let status: string;
+      if (!old || old.revision < s.revision) status = "applied";
+      else if (old.revision > s.revision) status = "superseded";
+      else if (old.digest !== d) return conflict("Snapshot revision was used with another payload");
+      else status = "present";
+      if (status === "applied") {
+        snapshots.set(key, { revision: s.revision, digest: d, entries: s.entries });
+        accepted.push({ sessionId: s.sessionId, hour: `${s.usageDate}T${s.usageHour}`, revision: s.revision, digest: d });
       }
-      if (req.method === "POST" && url.pathname === "/dashboard/token-usage/batch") {
-        calls.batches += 1;
-        const batch = (await req.json()) as any;
-        if (failNext) {
-          const f = failNext;
-          failNext = null;
-          return Response.json(f.body, { status: f.status });
-        }
-        if (batch.generation !== generation) return conflict("Usage stream generation changed");
-        const payload = digest([batch.snapshots, batch.calls ?? []]);
-        const prior = receipts.get(batch.batchId);
-        if (prior && prior !== payload) return conflict("Batch ID was used with another payload");
-        const results = [];
-        for (const s of batch.snapshots) {
-          const key = `${s.sessionId}|${s.usageDate}|${s.usageHour}`;
-          const old = snapshots.get(key);
-          const d = digest(s.entries);
-          let status: string;
-          if (!old || old.revision < s.revision) status = "applied";
-          else if (old.revision > s.revision) status = "superseded";
-          else if (old.digest !== d) return conflict("Snapshot revision was used with another payload");
-          else status = "present";
-          if (status === "applied") {
-            snapshots.set(key, { revision: s.revision, digest: d, entries: s.entries });
-            accepted.push({ sessionId: s.sessionId, hour: `${s.usageDate}T${s.usageHour}`, revision: s.revision, digest: d });
-          }
-          results.push({ sessionId: s.sessionId, usageDate: s.usageDate, usageHour: s.usageHour, status });
-        }
-        receipts.set(batch.batchId, payload);
-        sentTitles.push(...(batch.sessions ?? []));
-        const keys = (batch.calls ?? []).flatMap((c: any) => c.records.map((r: any) => `${c.sessionId}|${r.key}`));
-        sentRecords.push(keys);
-        if (!keys.length) return Response.json({ results });
-        const stored = keys.filter((k: string) => !records.has(k)).length;
-        for (const c of batch.calls) for (const r of c.records) records.set(`${c.sessionId}|${r.key}`, { ...r, batchHours: batch.snapshots.map((s: any) => `${s.sessionId}|${s.usageDate}|${s.usageHour}`) });
-        return Response.json({ results, calls: { stored, duplicates: keys.length - stored } });
-      }
-      if (url.pathname === "/dashboard/token-usage/stream/reset") {
-        calls.reset += 1;
-        return new Response("not expected", { status: 500 });
-      }
-      if (req.method === "GET" && url.pathname === "/observability/policy/lease") {
-        calls.lease += 1;
-        if (!lease) return new Response("no", { status: 503 });
-        return Response.json({ ...lease, expiresAt: new Date(Date.now() + 3600_000).toISOString() });
-      }
-      if (req.method === "POST" && url.pathname === "/v1/traces") {
-        calls.traces += 1;
-        spans.push(...decodeSpans(Buffer.from(await req.arrayBuffer())));
-        return new Response(new Uint8Array(0), { status: 200, headers: { "content-type": "application/x-protobuf" } });
-      }
-      calls.other.push(`${req.method} ${url.pathname}`);
-      return new Response("not found", { status: 404 });
-    },
+      results.push({ sessionId: s.sessionId, usageDate: s.usageDate, usageHour: s.usageHour, status });
+    }
+    receipts.set(batch.batchId, payload);
+    sentTitles.push(...(batch.sessions ?? []));
+    const keys = (batch.calls ?? []).flatMap((c: any) => c.records.map((r: any) => `${c.sessionId}|${r.key}`));
+    sentRecords.push(keys);
+    if (!keys.length) return { status: 200, body: { results } };
+    const stored = keys.filter((k: string) => !records.has(k)).length;
+    for (const c of batch.calls) for (const r of c.records) records.set(`${c.sessionId}|${r.key}`, { ...r, batchHours: batch.snapshots.map((s: any) => `${s.sessionId}|${s.usageDate}|${s.usageHour}`) });
+    return { status: 200, body: { results, calls: { stored, duplicates: keys.length - stored } } };
   });
 
-  const backend = `http://127.0.0.1:${server.port}`;
   return {
-    backend,
     calls,
     accepted,
-    spans,
-    login(overrides: Partial<Login> = {}): Login {
-      return {
-        backend,
-        apiKey: "ak_test_stubstubstubstubstub",
-        userId: "00000000-0000-4000-8000-000000000001",
-        orgId: "00000000-0000-4000-8000-000000000002",
-        email: "dev@example.com",
-        deviceId: "device-1",
-        deviceName: "test-host",
-        ...overrides,
-      };
-    },
+    requests: standIn.requests,
+    login: (overrides: Partial<Login> = {}) => testLogin(standIn.url, overrides),
     // What the backend now holds: hour key -> entries.
     stored(): Map<string, TokenUsageEntry[]> {
       return new Map([...snapshots].map(([k, v]) => [k, v.entries]));
@@ -140,6 +115,43 @@ export function startStubBackend() {
     failNextBatch(status: number, body: unknown) {
       failNext = { status, body };
     },
+    stop: () => standIn.close(),
+  };
+}
+
+export type UsageBackend = Awaited<ReturnType<typeof startUsageBackend>>;
+
+export function startStubBackend() {
+  const calls = { lease: 0, traces: 0, other: [] as string[] };
+  let lease: Record<string, unknown> | null = { captureMode: "metadata", revision: 1 };
+  const spans: Span[] = [];
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (req.method === "GET" && url.pathname === "/observability/policy/lease") {
+        calls.lease += 1;
+        if (!lease) return new Response("no", { status: 503 });
+        return Response.json({ ...lease, expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (req.method === "POST" && url.pathname === "/v1/traces") {
+        calls.traces += 1;
+        spans.push(...decodeSpans(Buffer.from(await req.arrayBuffer())));
+        return new Response(new Uint8Array(0), { status: 200, headers: { "content-type": "application/x-protobuf" } });
+      }
+      calls.other.push(`${req.method} ${url.pathname}`);
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  const backend = `http://127.0.0.1:${server.port}`;
+  return {
+    backend,
+    calls,
+    spans,
+    login: (overrides: Partial<Login> = {}) => testLogin(backend, overrides),
     setLease(next: Record<string, unknown> | null) {
       lease = next;
     },

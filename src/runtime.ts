@@ -113,7 +113,7 @@ export class Runtime {
     this.sessions = createSessionStore(path.join(DATA_DIR, "sessions"), () => this.mode());
     const login = () => this.login();
     this.audit = createAuditPump({ dataDir: DATA_DIR, login, savedLogins, log, report: (login, outcome) => this.posture.note(login, outcome) });
-    this.usage = createUsagePump({ dataDir: DATA_DIR, login, log });
+    this.usage = createUsagePump({ dataDir: DATA_DIR, login, log, report: (login, outcome) => this.posture.note(login, outcome) });
     this.traces = createTracePump({ login, log });
     this.keeper = createKeeper({ dataDir: DATA_DIR, sessions: this.sessions, login, posture: this.posture, log });
     this.builtin = { armoriqDir: ARMORIQ_DIR, ownTools: new Set(OWN_TOOL_NAMES), shadowedTools: this.shadowedTools };

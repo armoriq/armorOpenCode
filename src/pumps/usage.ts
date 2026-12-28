@@ -48,7 +48,7 @@ export type UsagePump = Pump & { observe(step: StepUsage): void; observeTitle(ti
 export type UsagePumpOptions = {
   intervalMs?: number;
   persistDelayMs?: number;
-  client?: (login: Login) => Promise<UsageClient>;
+  client?: (login: Login) => UsageClient | null;
 };
 
 const INTERVAL_MS = 60_000;
@@ -95,10 +95,13 @@ function failureOutcome(r: Extract<UsageResult<unknown>, { ok: false }>): Outcom
 }
 
 // On kick() (session idle) and every 60 s: changed session-hours -> batch. 409 generation -> reinitialize and recapture.
-export function createUsagePump(deps: { dataDir: string; login: () => Login | null; log: Log }, options: UsagePumpOptions = {}): UsagePump {
+export function createUsagePump(
+  deps: { dataDir: string; login: () => Login | null; log: Log; report?: (login: Login, outcome: unknown) => void },
+  options: UsagePumpOptions = {},
+): UsagePump {
   const intervalMs = options.intervalMs ?? INTERVAL_MS;
   const persistDelayMs = options.persistDelayMs ?? PERSIST_DELAY_MS;
-  const makeClient = options.client ?? createUsageClient;
+  const makeClient = options.client ?? ((login: Login) => createUsageClient(login, deps.report));
 
   // Steps observed but not yet merged into their session file, grouped by the login scope they were observed under.
   let pending = new Map<string, Pending>();
@@ -235,7 +238,7 @@ export function createUsagePump(deps: { dataDir: string; login: () => Login | nu
             await settle(item.file);
             continue;
           }
-          if (res.relogin || res.retryable) return failureOutcome(res);
+          if (res.relogin || res.retryable || res.status === undefined) return failureOutcome(res);
           const parts = splitParts(item.batch);
           if (parts.length > 1) {
             // Split so one bad session-hour does not hold back the rest; the outer loop re-reads the queue.
@@ -271,7 +274,11 @@ export function createUsagePump(deps: { dataDir: string; login: () => Login | nu
     }
     // Loading the SDK stalls the shared thread, so wait until there is something to send.
     if (!dirty.get(dir)?.size && !(await queuedBatches(dir)).length) return intervalMs;
-    if (client?.key !== key) client = { key, value: await makeClient(login) };
+    if (client?.key !== key) {
+      const value = makeClient(login);
+      if (!value) return intervalMs;
+      client = { key, value };
+    }
     const c = client.value;
 
     for (let attempt = 0; attempt < 2; attempt++) {

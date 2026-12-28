@@ -1,12 +1,13 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { stepUsageFromPart } from "../support/step-usage.ts";
-import { scopeDir } from "../../src/io/backend-usage.ts";
+import { readSession, scopeDir, setGeneration } from "../../src/io/backend-usage.ts";
+import { plugin } from "../../src/io/edge.ts";
 import { createUsagePump, type UsagePump } from "../../src/pumps/usage.ts";
 import type { Log, Login, StepUsage } from "../../src/types.ts";
-import { startStubBackend, waitFor, type StubBackend } from "./stub-backend.ts";
+import { startUsageBackend, waitFor, type UsageBackend } from "./stub-backend.ts";
 
 const log: Log = process.env.DEBUG_USAGE ? { info: console.log, warn: console.log, error: console.log } : { info() {}, warn() {}, error() {} };
 const SONNET = "anthropic/claude-sonnet-5";
@@ -31,12 +32,15 @@ const entry = (model: string, inputTokens: number, outputTokens: number, cacheRe
   cacheWriteTokens,
 });
 
-let stub: StubBackend;
+let stub: UsageBackend;
 let dataDir: string;
+let outcomes: unknown[] = [];
+let reportedFor: Login[] = [];
 const pumps: UsagePump[] = [];
+const postures = () => outcomes.map((o) => plugin().postureFrom(o, 0)?.kind ?? null);
 
 function pump(login: Login = stub.login()) {
-  const p = createUsagePump({ dataDir, login: () => login, log }, { intervalMs: 60_000, persistDelayMs: 1 });
+  const p = createUsagePump({ dataDir, login: () => login, log, report: (l, o) => (reportedFor.push(l), outcomes.push(o)) }, { intervalMs: 60_000, persistDelayMs: 1 });
   pumps.push(p);
   p.start();
   return p;
@@ -45,18 +49,41 @@ function pump(login: Login = stub.login()) {
 const queueFiles = async (login: Login) =>
   (await readdir(path.join(scopeDir(dataDir, login), "queue")).catch(() => [] as string[])).filter((n) => n.endsWith(".json"));
 
+beforeAll(() => {
+  delete process.env.ARMORIQ_PROXY_URL;
+  delete process.env.ARMORIQ_CSRG_URL;
+});
+
 beforeEach(async () => {
-  stub = startStubBackend();
+  stub = await startUsageBackend();
+  outcomes = [];
+  reportedFor = [];
   dataDir = await mkdtemp(path.join(tmpdir(), "aoc-usage-"));
 });
 
 afterEach(async () => {
   await Promise.all(pumps.splice(0).map((p) => p.stop()));
-  stub.stop();
+  await stub.stop();
   await rm(dataDir, { recursive: true, force: true });
 });
 
-describe("usage pump against a stub backend", () => {
+describe("usage pump through the SDK usage client", () => {
+  test("the stream and the batch go to the proxy's /v1/usage routes through the SDK, and each answer reaches posture", async () => {
+    const p = pump();
+    for (const s of threeSteps()) p.observe(s);
+    p.kick();
+    await waitFor(() => stub.stored().size === 2 && postures().length === 2, 10_000, "two stored hours and both answers noted");
+    expect(stub.requests.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /v1/usage/stream", "POST /v1/usage/batch"]);
+    for (const r of stub.requests) {
+      expect(r.headers["x-api-key"]).toBe(stub.login().apiKey);
+      expect(r.headers["x-armoriq-client"]).toMatch(/^armoropencode\//);
+    }
+    const batch = stub.requests[1]!.body as Record<string, unknown>;
+    expect(Object.keys(batch).sort()).toEqual(["batchId", "calls", "deviceName", "generation", "snapshots"]);
+    expect(batch.deviceName).toBe("test-host");
+    expect(postures()).toEqual(["ok", "ok"]);
+  });
+
   test("three steps across two models and an hour boundary become the exact session-hour snapshots", async () => {
     const p = pump();
     for (const s of threeSteps()) p.observe(s);
@@ -102,6 +129,7 @@ describe("usage pump against a stub backend", () => {
     await first.stop();
     expect((await queueFiles(stub.login())).length).toBe(1);
     expect(stub.stored().size).toBe(0);
+    expect(postures()).toEqual(["ok"]);
 
     pump();
     await waitFor(() => stub.stored().size === 2);
@@ -122,7 +150,7 @@ describe("usage pump against a stub backend", () => {
 
     expect(stub.calls.conflicts).toEqual(["Usage stream generation changed"]);
     expect(stub.calls.initialize).toBe(2);
-    expect(stub.calls.reset).toBe(0);
+    expect(stub.requests.filter((r) => r.route === null)).toEqual([]);
     expect(stub.totals()).toEqual({ [SONNET]: entry(SONNET, 400, 47, 3000, 50), [GPT]: entry(GPT, 201, 20, 0, 0) });
   });
 
@@ -176,6 +204,7 @@ describe("usage pump against a stub backend", () => {
     await waitFor(() => stub.stored().size === 2 && stub.records().size === 3, 10_000, "split batches landed");
     expect(stub.sentRecords.map((keys) => keys.length).sort()).toEqual([1, 2]);
     for (const r of stub.records().values()) expect(r.batchHours).toEqual([`ses_a|2026-10-11|${Number(r.occurredAt.slice(11, 13))}`]);
+    expect(postures()).not.toContain("unreachable");
   });
 
   test("a new stream generation resends every call record", async () => {
@@ -214,6 +243,50 @@ describe("usage pump against a stub backend", () => {
     expect(stub.sentTitles[1]).toEqual(title("Fix the usage batch and titles", "2026-10-11T11:40:00.000Z"));
   });
 
+  test("each answer is reported for the login the request was sent with, even after the login changes", async () => {
+    const login = stub.login({ apiKey: "ak_live_first" });
+    const next = stub.login({ apiKey: "ak_live_next" });
+    const sent = () => stub.requests.some((r) => r.headers["x-api-key"] === login.apiKey);
+    const p = createUsagePump(
+      { dataDir, login: () => (sent() ? next : login), log, report: (l, o) => (reportedFor.push(l), outcomes.push(o)) },
+      { intervalMs: 60_000, persistDelayMs: 1 },
+    );
+    pumps.push(p);
+    p.start();
+    for (const s of threeSteps()) p.observe(s);
+    p.kick();
+    await waitFor(() => stub.stored().size === 2 && reportedFor.length === 2, 10_000, "two stored hours and both answers noted");
+    expect(reportedFor).toHaveLength(2);
+    for (const l of reportedFor) expect(l).toBe(login);
+  });
+
+  test("a call that fails before reaching any backend keeps the batch queued and refuses nothing", async () => {
+    const login = stub.login({ backend: "https://usage.selfhosted.invalid" });
+    await setGeneration(scopeDir(dataDir, login), "00000000-0000-4000-8000-0000000000aa");
+    const p = pump(login);
+    for (const s of threeSteps()) p.observe(s);
+    p.kick();
+    await waitFor(() => outcomes.length > 0, 10_000, "the failed call");
+    await p.stop();
+    expect((outcomes[0] as Error).constructor.name).toBe("ConfigurationException");
+    expect(await queueFiles(login)).toHaveLength(1);
+    expect(await readdir(path.join(scopeDir(dataDir, login), "queue", "refused")).catch(() => [])).toEqual([]);
+    const state = await readSession(scopeDir(dataDir, login), "ses_a");
+    expect(state.refused ?? {}).toEqual({});
+    expect(state.refusedCalls ?? []).toEqual([]);
+  });
+
+  test("a 500 from the usage route alone does not mark the login unreachable", async () => {
+    stub.failNextBatch(500, { message: "usage store down" });
+    const p = pump();
+    for (const s of threeSteps()) p.observe(s);
+    p.kick();
+    await waitFor(() => stub.calls.batches === 1);
+    await p.stop();
+    expect((await queueFiles(stub.login())).length).toBe(1);
+    expect(postures()).toEqual(["ok"]);
+  });
+
   test("relogin_required pauses the pump until the login changes", async () => {
     // conmap-auto dev src/common/tool-telemetry.ts ReloginRequiredException
     stub.failNextBatch(403, { statusCode: 403, error: "relogin_required", reason: "no_product", message: "Run: armoriq login" });
@@ -225,6 +298,7 @@ describe("usage pump against a stub backend", () => {
     await Bun.sleep(200);
     expect(stub.calls.batches).toBe(1);
     expect(stub.stored().size).toBe(0);
+    expect(postures()).toEqual(["ok", "relogin_required"]);
   });
 
   test("two processes writing the same session never reuse a revision", async () => {
@@ -282,7 +356,7 @@ describe("idle", () => {
     const login = stub.login();
     const p = createUsagePump(
       { dataDir, login: () => login, log },
-      { intervalMs: 20, persistDelayMs: 1, client: async () => (made++, { initialize: async () => ({ ok: false, retryable: true, reason: "x" }), send: async () => ({ ok: false, retryable: true, reason: "x" }) }) },
+      { intervalMs: 20, persistDelayMs: 1, client: () => (made++, { initialize: async () => ({ ok: false, retryable: true, reason: "x" }), send: async () => ({ ok: false, retryable: true, reason: "x" }) }) },
     );
     pumps.push(p);
     p.start();
