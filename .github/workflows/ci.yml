@@ -61,6 +61,20 @@ jobs:
       - name: Lint
         run: bun run lint
 
+      - name: No network module loaded outside the SDK
+        run: |
+          mods="[\"'\`](node:)?(https?|http2|tls|net|dgram|dns|_http_client|_http_agent|_tls_wrap|axios|undici|follow-redirects|https?-proxy-agent|agent-base)([\"'\`]|/)|node_modules/(axios|undici|follow-redirects|https?-proxy-agent|agent-base)([\"'\`]|/)|@armoriq/sdk/dist|[\"'\`](\.\./)+(scripts|bench|test)([\"'\`]|/)"
+          names="[\"'\`](fetch|WebSocket|EventSource|XMLHttpRequest|Bun)[\"'\`]|getBuiltinModule"
+          bun="(^|[^[:alnum:]_\$])(import|require)[[:space:]]*(\?\.)?[[:space:]]*\([[:space:]]*[\"'\`]bun[\"'\`]"
+          evals="(^|[^[:alnum:]_\$])(eval|Function)[[:space:]]*(\?\.)?[[:space:]]*\(|(^|[^[:alnum:]_\$])set(Timeout|Interval|Immediate)[[:space:]]*(\?\.)?[[:space:]]*\([[:space:]]*[\"'\`]"
+          types="s/typeof[[:space:]]+import[[:space:]]*\([[:space:]]*[\"'\`][^\"'\`]*[\"'\`][[:space:]]*\)[[:space:]]*([]};,)>|&=])/\1/g"
+          hits=$({ grep -arEn "$mods|$names|$bun|$evals" src index.ts | sed -E "$types" | grep -aE "$mods|$names|$bun|$evals"; grep -arn createRequire src index.ts | grep -av '^src/io/edge\.ts:'; git ls-files src | grep -a node_modules/; }) || true
+          if [ -n "$hits" ]; then
+            echo "$hits"
+            echo "src or index.ts names a network module, a network global, eval, a path into scripts, bench or test, or createRequire outside src/io/edge.ts, or git tracks a node_modules path under src; ArmorIQ calls go through @armoriq/sdk"
+            exit 1
+          fi
+
       # The headless session and test/e2e drive the real OpenCode binary against a local stub model
       # and stub backend, so no model or ArmorIQ credentials are needed on the runner.
       - name: Install OpenCode
