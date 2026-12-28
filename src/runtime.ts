@@ -108,7 +108,7 @@ export class Runtime {
     });
     const note = (outcome: unknown) => this.posture.note(this.credentials.current(), outcome);
     this.policy = createPolicySource(path.join(DATA_DIR, "policy.json"), log);
-    this.org = createOrgMode(path.join(DATA_DIR, "org-mode.json"), log);
+    this.org = createOrgMode(path.join(DATA_DIR, "org-mode.json"), log, undefined, (login, outcome) => this.posture.note(login, outcome));
     this.bundle = createPolicyBundle({ log, login: () => this.login(), dataDir: DATA_DIR, enabled: V2_ENABLED, report: note });
     this.sessions = createSessionStore(path.join(DATA_DIR, "sessions"), () => this.mode());
     const login = () => this.login();
