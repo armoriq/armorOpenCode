@@ -1,0 +1,10 @@
+const dir = process.argv[2]!;
+const { ArmorOpenCode } = await import("../../../src/hosts/v1/plugin.ts");
+const client = { app: { log: async () => {} }, tui: { showToast: async () => {} } };
+const hooks = await ArmorOpenCode({ client, worktree: dir, directory: dir } as never, {});
+const write = (callID: string) => hooks["tool.execute.before"]!({ sessionID: "ses_sig", callID, tool: "write" }, { args: { filePath: `${dir}/${callID}.txt` } }).catch(() => {});
+await write("c1");
+await hooks.event!({ event: { type: "session.status", properties: { sessionID: "ses_sig", status: { type: "idle" } } } } as never);
+await write("c2");
+setInterval(() => {}, 60_000);
+console.log("ready");

@@ -106,6 +106,7 @@ export type CompiledPolicy = {
 export type AuditStatus = "success" | "failed" | "error" | "blocked" | "held";
 
 export type AuditRow = {
+  client_row_id?: string;
   plan_id?: string;
   session_id: string;
   agent_id?: string;

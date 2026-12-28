@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { hostFor } from "../src/host.ts";
 import { probeBackend } from "../src/io/backend-health.ts";
+import { legacyResult } from "../src/io/edge.ts";
 import { createAuditPump, type AuditPump } from "../src/pumps/audit.ts";
 import { Runtime } from "../src/runtime.ts";
 import { createBackendPosture, RECHECK_AFTER_MS } from "../src/state/backend-posture.ts";
@@ -22,8 +23,8 @@ function backend() {
       const url = new URL(req.url);
       if (state.mode === "hang") return new Promise<Response>(() => {});
       if (state.mode === "503") return new Response("unavailable", { status: 503 });
-      if (state.mode === "401" && url.pathname !== "/auth/health") return Response.json({ message: "Unauthorized" }, { status: 401 });
-      if (url.pathname === "/iap/audit/batch") {
+      if (state.mode === "401" && url.pathname !== "/auth/health") return Response.json({ code: "key_rejected", message: "Unauthorized" }, { status: 401 });
+      if (url.pathname === "/v1/audit") {
         const { rows } = (await req.json()) as { rows: AuditRow[] };
         state.batches.push(rows);
         return accepted(rows);
@@ -63,7 +64,7 @@ async function runtime(b: ReturnType<typeof backend>, opts: { pump?: boolean; no
       dataDir: scratch(),
       login: () => rt.login(),
       log: memoryLog().log,
-      report: rt.posture.report,
+      report: (_from: Login, outcome: unknown) => rt.posture.report(legacyResult(outcome)),
       timing: { intervalMs: 60_000, minBackoffMs: 60_000, maxBackoffMs: 60_000 },
     });
     rt.audit = pump;

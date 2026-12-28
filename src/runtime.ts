@@ -8,7 +8,8 @@ import { evaluateV2, MCP_REVIEW_RULE, type V2Outcome } from "./core/policy-v2.ts
 import { stepUsage, titleFromSession } from "./core/usage.ts";
 import { resolveHold } from "./io/backend-approval.ts";
 import { probeBackend } from "./io/backend-health.ts";
-import { createCredentials, type Credentials } from "./io/credentials.ts";
+import { createCredentials, savedLogins, type Credentials } from "./io/credentials.ts";
+import { legacyResult } from "./io/edge.ts";
 import { loginCommand } from "./reach/login.ts";
 import { createAuditPump, type AuditPump } from "./pumps/audit.ts";
 import { createTokenPump } from "./pumps/token.ts";
@@ -103,7 +104,16 @@ export class Runtime {
     this.bundle = createPolicyBundle({ log, login: () => this.login(), enabled: V2_ENABLED, report });
     this.sessions = createSessionStore(path.join(DATA_DIR, "sessions"), () => this.mode());
     const login = () => this.login();
-    this.audit = createAuditPump({ dataDir: DATA_DIR, login, log, report, relogin: (reason) => this.credentials.markRelogin(reason) });
+    this.audit = createAuditPump({
+      dataDir: DATA_DIR,
+      login,
+      savedLogins,
+      log,
+      report: (from, outcome) => {
+        const current = this.credentials.current();
+        if (current && current.backend === from.backend && current.apiKey === from.apiKey) report(legacyResult(outcome));
+      },
+    });
     this.usage = createUsagePump({ dataDir: DATA_DIR, login, log });
     this.traces = createTracePump({ login, log });
     this.tokens = createTokenPump({ sessions: this.sessions, login, log, report });

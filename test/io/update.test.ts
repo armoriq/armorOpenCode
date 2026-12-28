@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { applyStagedUpdate, resetUpdateForTests, runUpdate, START_SWAP_AFTER_MS, startUpdate, updatePaths } from "../../src/io/update-apply.ts";
+import { applyStagedUpdate, REQUIRED_DEPS, resetUpdateForTests, runUpdate, START_SWAP_AFTER_MS, startUpdate, updatePaths } from "../../src/io/update-apply.ts";
 import { checkForUpdate, compareTags, parseTagListing } from "../../src/io/update-check.ts";
 import { memoryLog, scratch } from "./helpers/stub.ts";
 
@@ -28,7 +28,7 @@ const version = (dir: string) => (JSON.parse(readFileSync(join(dir, "package.jso
 // Local file: packages stand in for the two runtime dependencies, so staging installs them offline.
 function fakeDeps(root: string): Record<string, string> {
   const deps: Record<string, string> = {};
-  for (const name of ["@armoriq/sdk", "@opencode-ai/plugin"]) {
+  for (const name of REQUIRED_DEPS) {
     const dir = join(root, name.replace("/", "__"));
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "package.json"), JSON.stringify({ name, version: "1.0.0" }));

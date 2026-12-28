@@ -58,7 +58,7 @@ try {
 
   const rows = backend
     .requests()
-    .filter((r) => r.path === "/iap/audit/batch")
+    .filter((r) => r.path === "/v1/audit")
     .flatMap((r) => (r.body as { rows?: { tool: string; status: string }[] })?.rows ?? []);
   const reads = rows.filter((r) => r.tool === "read").map((r) => r.status);
   check("audit rows: read success and read blocked", reads.includes("success") && reads.includes("blocked"), JSON.stringify(reads));
