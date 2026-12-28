@@ -1,4 +1,4 @@
-import * as PluginModule from "@armoriq/sdk-next/plugin";
+import * as PluginModule from "@armoriq/sdk/plugin";
 import type { Login } from "../types.ts";
 import { CLIENT } from "./credentials.ts";
 

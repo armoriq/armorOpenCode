@@ -30,7 +30,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "bun build src/plugin.ts --outdir dist --target bun --format esm --external @opencode-ai/plugin --external @armoriq/sdk --external @armoriq/sdk-next",
+    "build": "bun build src/plugin.ts --outdir dist --target bun --format esm --external @opencode-ai/plugin --external @armoriq/sdk",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint src test scripts bench index.ts",
     "test": "bun test",
@@ -43,9 +43,16 @@
   },
   "dependencies": {
     "@armoriq/policy-ir": "^0.1.9",
-    "@armoriq/sdk": "^0.8.24",
-    "@armoriq/sdk-next": "npm:@armoriq/sdk@^1.1.1",
+    "@armoriq/sdk": "^1.1.1",
     "@opencode-ai/plugin": "^1.18.31"
+  },
+  "overrides": {
+    "axios": "^1.23.0",
+    "follow-redirects": "^1.16.3",
+    "zod": "^4.6.6",
+    "cross-spawn": "^7.1.1",
+    "effect": "4.0.0-beta.107",
+    "toml": "^5.0.1"
   },
   "main": "src/plugin.ts",
   "exports": {

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { SessionRecord, SessionStore } from "@armoriq/sdk-next/plugin";
+import type { SessionRecord, SessionStore } from "@armoriq/sdk/plugin";
 import { isAlive, withLock } from "../io/shared-lock.ts";
 
 export type KeeperStore = SessionStore & {
