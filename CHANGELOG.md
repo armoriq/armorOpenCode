@@ -6,6 +6,9 @@ To release, open a pull request that sets `version` in `package.json` and rename
 
 ## [Unreleased]
 
+### Fixed
+- Revoking a plan (`trust_revoke`, and the revoke when a session is deleted) and re-anchoring a revised plan now send the intent token the backend issued for that plan. They sent a placeholder before, so every revoke failed. The token is kept with the session snapshot, so it survives a restart. A session restored from a snapshot written by an earlier version has no token: its next side-effecting call asks the model to register the plan again, and the revision that follows skips the re-anchor.
+
 ## [0.2.4] - 2026-12-03
 
 ### Changed
@@ -19,7 +22,6 @@ To release, open a pull request that sets `version` in `package.json` and rename
 - Workspace Monitor. Signed in, the plugin follows the mode set on the Tools Monitor page: Quiet (the default) runs every call and records on its audit row what Block would have done (`would_be`, `would_be_code`, `would_be_reason`); Show in chat also shows a notice for each such call; Block enforces as before. In Quiet and Show in chat no intent plan is required, no approval request is filed and a backend outage blocks nothing. `ARMORIQ_ORG_MODE=enforce` forces Block on one machine. Requests send `X-ArmorIQ-Monitor-Aware: 1`.
 
 ### Fixed
-- Revoking a plan (`trust_revoke`, and the revoke when a session is deleted) and re-anchoring a revised plan now send the intent token the backend issued for that plan. They sent a placeholder before, so every revoke failed. The token is kept with the session snapshot, so it survives a restart. A session restored from a snapshot written by an earlier version has no token: its next side-effecting call asks the model to register the plan again, and the revision that follows skips the re-anchor.
 - Signed in, a workspace policy bundle that could not be loaded, or that has not been confirmed recently, now blocks every non-read call until it loads. A backend that answers 403 or 404 for the bundle, or a bundle with no entry for this agent, still leaves the decision to the local policy, as in ArmorClaude and ArmorCodex. `/armor status` says when only read calls run.
 - The reachability check now uses the authenticated policy bundle request, so a failing bundle counts as an outage. A 401 from it leaves no bundle, so non-read calls stay blocked. In a workspace confirmed as Monitor, a missing bundle stops nothing.
 - On OpenCode 2, a guard that fails to start now blocks every tool call with an error instead of leaving the location unguarded.
