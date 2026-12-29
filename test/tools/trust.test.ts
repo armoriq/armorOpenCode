@@ -102,7 +102,7 @@ describe("trust_reanchor", () => {
     expect(body.reason).toBe("the plan was revised");
     expect(routed("mint")).toHaveLength(1);
     expect(rt.sessions.get(S).plan!.hash).not.toBe(oldHash);
-    expect(rt.auditRows).toContainEqual(expect.objectContaining({ action: "plan_revision", error_message: "plan_revision: need to write the report" }));
+    expect(rt.auditRows.filter((r) => (r as { action?: string }).action === "plan_revision")).toEqual([]);
   });
 
   test("with no registered plan it refuses and sends nothing", async () => {

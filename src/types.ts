@@ -100,7 +100,7 @@ export type CompiledPolicy = {
   evaluate(call: ToolCall): { effect: PolicyEffect; ruleId: string | null; reason: string };
 };
 
-export type AuditStatus = "success" | "failed" | "error" | "blocked" | "held";
+export type AuditStatus = "success" | "failed" | "error" | "blocked";
 
 export type AuditRow = {
   client_row_id?: string;

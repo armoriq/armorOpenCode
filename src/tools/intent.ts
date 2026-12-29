@@ -1,7 +1,7 @@
 import { parsePlan } from "../core/intent.ts";
 import type { Runtime } from "../runtime.ts";
 import { LOGIN_CHANGED, NOT_HELD } from "../state/keeper.ts";
-import type { ActiveToken, AuditRow, Login, Plan, Session, SessionID } from "../types.ts";
+import type { ActiveToken, Login, Plan, Session, SessionID } from "../types.ts";
 
 export const OWN_TOOL_NAMES: readonly string[] = ["register_intent_plan", "policy_read", "trust_reanchor", "trust_revoke"];
 
@@ -64,7 +64,7 @@ export async function registerPlan(rt: Runtime, ctx: PlanContext, raw: unknown, 
   }
   st.registering.add(id);
   try {
-    return await mintPlan(rt, login, session, parsed.plan, revising, reason);
+    return await mintPlan(rt, login, session, parsed.plan, revising);
   } finally {
     st.registering.delete(id);
   }
@@ -94,11 +94,10 @@ function forbiddenStep(rt: Runtime, id: SessionID, draft: Omit<Plan, "id">): str
   return null;
 }
 
-async function mintPlan(rt: Runtime, login: Login, session: Session, draft: Omit<Plan, "id">, revising: Plan | null, reason: string): Promise<string> {
+async function mintPlan(rt: Runtime, login: Login, session: Session, draft: Omit<Plan, "id">, revising: Plan | null): Promise<string> {
   const pending: Plan = { ...draft, id: revising?.id ?? "" };
   const previous = { token: session.token, cursor: session.stepCursor };
   rt.sessions.setPlan(session.id, pending, { status: "pending" });
-  if (revising) recordRevision(rt, login, session, revising, pending, reason);
   const registered = await rt.keeper.register(login, session.id, pending);
   if (revising && (registered.kind === "too_large" || registered.kind === "refused") && registered.kept) {
     rt.sessions.setPlan(session.id, revising, previous.token);
@@ -125,32 +124,6 @@ async function mintPlan(rt: Runtime, login: Login, session: Session, draft: Omit
   }
   if (revising) rt.sessions.noteRevision(session.id);
   return describeRegistered(rt.sessions.get(session.id).plan ?? pending, registered.token, revising !== null);
-}
-
-function recordRevision(rt: Runtime, login: Login, session: Session, previous: Plan, plan: Plan, reason: string): void {
-  const row: AuditRow = {
-    plan_id: previous.id || undefined,
-    session_id: session.id,
-    user_id: login.userId,
-    step_index: -1,
-    action: "plan_revision",
-    tool: "register_intent_plan",
-    input: {
-      reason: reason.slice(0, 2000),
-      old_plan_id: previous.id,
-      old_plan_hash: previous.hash,
-      new_plan_hash: plan.hash,
-      revision: plan.revision,
-    },
-    status: "held",
-    error_message: `plan_revision: ${reason.slice(0, 500)}`,
-    executed_at: new Date().toISOString(),
-  };
-  try {
-    rt.audit.enqueue(row);
-  } catch (error) {
-    rt.log.error("audit enqueue failed", { error: String(error) });
-  }
 }
 
 export async function reanchorPlan(rt: Runtime, ctx: PlanContext, updatedPlan: unknown, reason: string): Promise<string> {

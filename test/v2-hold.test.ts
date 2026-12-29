@@ -94,7 +94,7 @@ describe("a v2 hold on OpenCode", () => {
     expect(routed("mint")).toHaveLength(1);
     expect(routed("check")).toHaveLength(1);
     expect(routed("check")[0]!.body).toEqual({ token: "jwt-1", mcp: "opencode", tool: "write", arguments: args, session_id: sid, user_email: "dev@example.com" });
-    expect(rows()).toEqual([expect.objectContaining({ status: "held", plan_id: "plan-7", tool: "write" })]);
+    expect(rows()).toEqual([expect.objectContaining({ status: "blocked", plan_id: "plan-7", tool: "write" })]);
     expect(rows()[0]!.error_message).toContain("approval request req-42");
     expect(rt.notes).toContainEqual({ status: 200 });
   });
@@ -130,7 +130,7 @@ describe("a v2 hold on OpenCode", () => {
     const denied = await attempt("write", "c5");
     expect(denied?.decision.kind).toBe("hold");
     expect(denied?.message).toContain("the ArmorIQ check failed");
-    expect(rows()).toEqual([expect.objectContaining({ status: "held" })]);
+    expect(rows()).toEqual([expect.objectContaining({ status: "blocked" })]);
     expect(rt.notes.some((n) => n instanceof Error)).toBe(true);
   });
 

@@ -178,8 +178,8 @@ describe("audit rows", () => {
     const planned: Session = { ...session, plan: { id: "plan-9", hash: "h", goal: "g", steps: [], revision: 1, registeredInMessage: "m" } };
     const held = run("bash", agentWith([entry("Ask first", "agent", "active", { bash: "hold" })]));
     const decision = { ...held, requestId: "req-1" } as typeof held;
-    const row = toAuditRow({ call: call("bash"), session: planned, root: planned, status: "held", decision, output: null, error: null, durationMs: 0, at: NOW });
-    expect(row).toMatchObject({ status: "held", plan_id: "plan-9", output: { matchedPolicy: { name: "Ask first" } } });
+    const row = toAuditRow({ call: call("bash"), session: planned, root: planned, status: "blocked", decision, output: null, error: null, durationMs: 0, at: NOW });
+    expect(row).toMatchObject({ status: "blocked", plan_id: "plan-9", output: { matchedPolicy: { name: "Ask first" } } });
     expect(row.error_message).toBe('approval_required: ArmorIQ policy "Ask first" holds bash for approval (bash#0) (approval request req-1)');
   });
 
