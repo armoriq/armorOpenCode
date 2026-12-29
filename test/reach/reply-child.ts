@@ -24,7 +24,7 @@ observed.empty = await h.ownTools.reanchor({ ...call, sessionId: "empty" as Sess
 rt.setPolicy(allowAllPolicy());
 rt.sessions.clearPlan(call.sessionId);
 rt.setLogin({ backend: "https://api.armoriq.ai", apiKey: "ak_test", userId: "", orgId: "", email: "", deviceId: "", deviceName: "" });
-const token = (denied: string[] = [], held: string[] = []) => ({ ok: true, value: { planId: "p", token: { status: "active", jwt: "test", expiresAt: 4102444800000, deniedTools: new Set(denied), heldTools: new Set(held) } } });
+const token = (denied: string[] = [], held: string[] = []) => ({ ok: true, value: { planId: "p", token: { status: "active", jwt: "test", intent: {}, expiresAt: 4102444800000, deniedTools: new Set(denied), heldTools: new Set(held) } } });
 result = token();
 observed.minted = await h.ownTools.registerIntentPlan(call, planArgs("bash"), "");
 observed.reason = await h.ownTools.registerIntentPlan(call, planArgs("bash"), "");

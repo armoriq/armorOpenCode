@@ -35,7 +35,7 @@ beforeEach(async () => {
   rt.sessions.setPlan(
     sid,
     { id: "plan-7", hash: "ph", goal: "write hello", steps: [{ action: "read", tool: "read" }, { action: "write", tool: "write" }], revision: 1, registeredInMessage: "m1" },
-    { status: "active", jwt, expiresAt: Date.now() + 3_600_000, deniedTools: new Set(), heldTools: new Set() },
+    { status: "active", jwt, intent: {}, expiresAt: Date.now() + 3_600_000, deniedTools: new Set(), heldTools: new Set() },
   );
 });
 
@@ -145,7 +145,7 @@ test("an MCP review hold checks the registered server and requires explicit appr
   rt.sessions.setPlan(
     sid,
     { id: "plan-7", hash: "ph", goal: "read a note", steps: [{ action: "read", tool }], revision: 1, registeredInMessage: "m1" },
-    { status: "active", jwt, expiresAt: Date.now() + 3_600_000, deniedTools: new Set(), heldTools: new Set() },
+    { status: "active", jwt, intent: {}, expiresAt: Date.now() + 3_600_000, deniedTools: new Set(), heldTools: new Set() },
   );
   stub.queue("/iap/sdk/enforce", { body: { allowed: true, enforcementAction: "allow", reason: "allowed" } });
   expect((await attempt(tool, "review-1"))?.message).toContain("did not confirm workspace approval");

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createSessionStore } from "../../src/state/sessions.ts";
@@ -15,7 +15,7 @@ const plan = (tools: string[], revision = 1): Plan => ({
   revision,
   registeredInMessage: "m1",
 });
-const active = (): Token => ({ status: "active", jwt: "jwt", expiresAt: Date.now() + 3_600_000, deniedTools: new Set(["rm"]), heldTools: new Set(["deploy"]) });
+const active = (): Token => ({ status: "active", jwt: "jwt", intent: { signature: "sig" }, expiresAt: Date.now() + 3_600_000, deniedTools: new Set(["rm"]), heldTools: new Set(["deploy"]) });
 
 describe("session store", () => {
   test("root follows parentId through nested subagents", () => {
@@ -86,7 +86,27 @@ describe("session store", () => {
     if (t?.status === "active") {
       expect(t.deniedTools.has("rm")).toBe(true);
       expect(t.heldTools.has("deploy")).toBe(true);
+      expect(t.intent).toEqual({ signature: "sig" });
     }
+  });
+
+  test.each([
+    ["no intent token, as an earlier version wrote it", undefined],
+    ["an intent token with no signature", {}],
+  ])("a snapshot whose token carries %s is restored with the plan and no token", async (_name, intent) => {
+    const d = dir();
+    const first = createSessionStore(d, () => "enforce");
+    first.open(sid("ses_old"), null, "enforce");
+    first.setPlan(sid("ses_old"), plan(["bash"]), active());
+    await Bun.sleep(250);
+    const file = path.join(d, "ses_old.json");
+    const snap = JSON.parse(readFileSync(file, "utf8"));
+    snap.token.intent = intent;
+    writeFileSync(file, JSON.stringify(snap));
+
+    const restored = createSessionStore(d, () => "enforce").open(sid("ses_old"), null, "enforce");
+    expect(restored.plan).toEqual(plan(["bash"]));
+    expect(restored.token).toBeNull();
   });
 
   test("snapshot writes are coalesced and do not block the caller", async () => {
