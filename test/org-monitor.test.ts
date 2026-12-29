@@ -184,6 +184,28 @@ describe("the workspace mode source, edge cases", () => {
     expect(reread.known(loginFor("org-2"))).toBe(false);
   });
 
+  test("one member cannot reuse another member's mode in the same workspace", async () => {
+    const file = tmpFile();
+    const alice = { ...loginFor("org-1"), userId: "alice" };
+    const bob = { ...alice, userId: "bob", apiKey: "bob-key" };
+    const source = createOrgMode(file, log, async () => ({ mode: "shadow", notices: false }));
+
+    await source.refresh(alice);
+    expect(source.current(alice).mode).toBe("shadow");
+    expect(source.current(bob).mode).toBe("enforce");
+    expect(createOrgMode(file, log).current(bob).mode).toBe("enforce");
+  });
+
+  test("a profile without a member has no persisted mode", async () => {
+    const file = tmpFile();
+    const login = { ...loginFor("org-1"), userId: "" };
+    const source = createOrgMode(file, log, async () => ({ mode: "shadow", notices: false }));
+
+    await source.refresh(login);
+    expect(source.current(login).mode).toBe("shadow");
+    expect(createOrgMode(file, log).current(login).mode).toBe("enforce");
+  });
+
   test("the same answer for a new workspace is saved under that workspace", async () => {
     const file = tmpFile();
     await createOrgMode(file, log, async () => ({ mode: "enforce", notices: false })).refresh(loginFor("org-1"));

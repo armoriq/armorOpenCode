@@ -9,14 +9,22 @@ To release, open a pull request that sets `version` in `package.json` and rename
 ### Added
 - The plugin is published to npm as `@armoriq/armoropencode`. When a release is cut, the Release workflow publishes that version to npm, with provenance, once its GitHub release exists. It publishes the commit the release tag names, never a later one, and it runs in the `npm-publish` environment through npm trusted publishing, so no long-lived token is stored. The first publish, before the package exists on npm, takes a token scoped to this package from that environment's `NPM_TOKEN` secret, which is revoked afterwards. `opencode plugin add @armoriq/armoropencode` installs it on OpenCode 2, and `"plugin": ["@armoriq/armoropencode"]` on OpenCode 1. An npm install does not update itself.
 
-### Added
-- Workspace Monitor. Signed in, the plugin follows the mode set on the Tools Monitor page: Quiet (the default) runs every call and records on its audit row what Block would have done (`would_be`, `would_be_code`, `would_be_reason`); Show in chat also shows a notice for each such call; Block enforces as before. In Quiet and Show in chat no intent plan is required, no approval request is filed and a backend outage blocks nothing. `ARMORIQ_ORG_MODE=enforce` forces Block on one machine. Requests send `X-ArmorIQ-Monitor-Aware: 1`.
+### Fixed
+- Revoking a plan (`trust_revoke`, and the revoke when a session is deleted) and re-anchoring a revised plan now send the intent token the backend issued for that plan. They sent a placeholder before, so every revoke failed. The token is kept with the session snapshot, so it survives a restart. A session restored from a snapshot written by an earlier version has no token: its next side-effecting call asks the model to register the plan again, and the revision that follows skips the re-anchor.
+
+## [0.2.4] - 2026-12-03
 
 ### Changed
 - The plugin, installer and uninstaller now use the production SDK package `@armoriq/sdk` 0.8.24 instead of `@armoriq/sdk-dev`, and the sign in command is `npx -y @armoriq/sdk@^0.8.24 login`. Every SDK call is still given the configured backend, so a staging install (`ARMORIQ_BACKEND_URL=https://staging-api.armoriq.ai` or a `backendUrl` plugin option) keeps reporting to staging. Existing logins in `~/.armoriq/credentials.json` carry over.
 
+## [0.2.3] - 2026-11-30
+
+- Workspace v2 folder rules now cover direct file reads and shell calls that name a file path (#231).
+
+### Added
+- Workspace Monitor. Signed in, the plugin follows the mode set on the Tools Monitor page: Quiet (the default) runs every call and records on its audit row what Block would have done (`would_be`, `would_be_code`, `would_be_reason`); Show in chat also shows a notice for each such call; Block enforces as before. In Quiet and Show in chat no intent plan is required, no approval request is filed and a backend outage blocks nothing. `ARMORIQ_ORG_MODE=enforce` forces Block on one machine. Requests send `X-ArmorIQ-Monitor-Aware: 1`.
+
 ### Fixed
-- Revoking a plan (`trust_revoke`, and the revoke when a session is deleted) and re-anchoring a revised plan now send the intent token the backend issued for that plan. They sent a placeholder before, so every revoke failed. The token is kept with the session snapshot, so it survives a restart. A session restored from a snapshot written by an earlier version has no token: its next side-effecting call asks the model to register the plan again, and the revision that follows skips the re-anchor.
 - Signed in, a workspace policy bundle that could not be loaded, or that has not been confirmed recently, now blocks every non-read call until it loads. A backend that answers 403 or 404 for the bundle, or a bundle with no entry for this agent, still leaves the decision to the local policy, as in ArmorClaude and ArmorCodex. `/armor status` says when only read calls run.
 - The reachability check now uses the authenticated policy bundle request, so a failing bundle counts as an outage. A 401 from it leaves no bundle, so non-read calls stay blocked. In a workspace confirmed as Monitor, a missing bundle stops nothing.
 - On OpenCode 2, a guard that fails to start now blocks every tool call with an error instead of leaving the location unguarded.

@@ -85,6 +85,7 @@ export function toSdkPlan(plan: Omit<Plan, "id">): Record<string, unknown> {
       tool: s.tool,
       mcp: AGENT_ID,
       description: s.action,
+      ...(s.params && { arguments: s.params }),
       metadata: s.params ? { inputs: s.params } : {},
     })),
     metadata: { goal: plan.goal, source: "opencode-registered", plan_hash: plan.hash },
