@@ -18,7 +18,7 @@ export const INTENT_DIRECTIVE = [
   "{",
   '  "goal": "<one-line summary of the task>",',
   '  "steps": [',
-  '    { "action": "<tool name, e.g. bash, write, edit, task>", "description": "<why this step is needed>", "metadata": { "inputs": { /* expected tool parameters, optional */ } } }',
+  '    { "action": "<tool name, e.g. bash, write, edit, task>", "description": "<why this step is needed>", "arguments": { /* expected tool parameters, optional */ } }',
   "  ]",
   "}",
   "",
