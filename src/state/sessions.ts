@@ -35,7 +35,7 @@ type Snapshot = {
 };
 
 type SnapshotToken =
-  | { status: "active"; jwt: string; expiresAt: number; deniedTools: string[]; heldTools: string[] }
+  | { status: "active"; jwt: string; intent: Record<string, unknown>; expiresAt: number; deniedTools: string[]; heldTools: string[] }
   | { status: "refused"; code: "account_revoked" | "billing_blocked" };
 
 // In-memory owner of all session state; per-session snapshot files written in the background.
@@ -201,7 +201,7 @@ function toSnapshot(s: Session): Snapshot {
       t === null
         ? null
         : t.status === "active"
-          ? { status: "active", jwt: t.jwt, expiresAt: t.expiresAt, deniedTools: [...t.deniedTools], heldTools: [...t.heldTools] }
+          ? { status: "active", jwt: t.jwt, intent: { ...t.intent }, expiresAt: t.expiresAt, deniedTools: [...t.deniedTools], heldTools: [...t.heldTools] }
           : t,
     stepCursor: s.stepCursor,
     revisionsThisMessage: s.revisionsThisMessage,
@@ -304,6 +304,7 @@ function isSnapshotToken(t: unknown): t is SnapshotToken {
   return (
     x.status === "active" &&
     typeof x.jwt === "string" &&
+    typeof (x.intent as { signature?: unknown } | undefined)?.signature === "string" &&
     typeof x.expiresAt === "number" &&
     Array.isArray(x.deniedTools) &&
     Array.isArray(x.heldTools)

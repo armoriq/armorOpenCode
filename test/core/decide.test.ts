@@ -41,6 +41,7 @@ const PLAN = makePlan([{ action: "read" }, { action: "edit" }, { action: "bash",
 const active = (over: Partial<Extract<Token, { status: "active" }>> = {}): Token => ({
   status: "active",
   jwt: "jwt",
+  intent: {},
   expiresAt: NOW + 60_000,
   deniedTools: new Set(),
   heldTools: new Set(),

@@ -27,7 +27,7 @@ describe("/armor", () => {
     rt.sessions.setPlan(
       sid("s"),
       { id: "plan-9", hash: "h", goal: "fix the build", steps: [{ action: "run tests", tool: "bash" }, { action: "edit", tool: "edit" }], revision: 2, registeredInMessage: "m" },
-      { status: "active", jwt: "j", expiresAt, deniedTools: new Set(), heldTools: new Set() },
+      { status: "active", jwt: "j", intent: {}, expiresAt, deniedTools: new Set(), heldTools: new Set() },
     );
     rt.sessions.advance(sid("s"), 0);
     const out = handleArmorCommand("/armor status", "s", rt)!;

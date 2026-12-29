@@ -70,10 +70,14 @@ export type Plan = {
   registeredInMessage: string;
 };
 
+// The signed token object the mint returned for the plan; the trust routes accept only this one.
+export type IntentToken = Readonly<Record<string, unknown>>;
+
 export type Token =
   | {
       status: "active";
       jwt: string;
+      intent: IntentToken;
       expiresAt: number;
       deniedTools: ReadonlySet<string>;
       heldTools: ReadonlySet<string>;
