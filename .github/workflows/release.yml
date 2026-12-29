@@ -49,6 +49,7 @@ jobs:
   npm:
     needs: release
     runs-on: ubuntu-latest
+    environment: npm-publish
     permissions:
       contents: read
       id-token: write
@@ -57,13 +58,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
-      - name: Publish the released version to npm
+      - name: Update npm for trusted publishing
+        run: npm install -g npm@11.21.3
+
+      - name: Publish the released version's tag to npm
         env:
           GH_TOKEN: ${{ github.token }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -78,8 +84,14 @@ jobs:
             echo "$NAME@$VERSION is already on npm."
             exit 0
           fi
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error::the NPM_TOKEN secret is not set"
+          TAG_SHA="$(git rev-parse --verify "refs/tags/v$VERSION^{commit}")"
+          if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+            echo "v$VERSION tags $TAG_SHA, not $GITHUB_SHA; publishing the tagged commit."
+            git checkout --detach "$TAG_SHA"
+          fi
+          TAGGED_VERSION="$(node -p 'require("./package.json").version')"
+          if [ "$TAGGED_VERSION" != "$VERSION" ]; then
+            echo "::error::v$VERSION's package.json says $TAGGED_VERSION"
             exit 1
           fi
           npm publish --access public --provenance

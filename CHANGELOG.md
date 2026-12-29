@@ -7,7 +7,7 @@ To release, open a pull request that sets `version` in `package.json` and rename
 ## [Unreleased]
 
 ### Added
-- The plugin is published to npm as `@armoriq/armoropencode`. When a release is cut, the Release workflow publishes that version to npm, with provenance, once its GitHub release exists. It needs the `NPM_TOKEN` repository secret. `opencode plugin add @armoriq/armoropencode` installs it on OpenCode 2, and `"plugin": ["@armoriq/armoropencode"]` on OpenCode 1. An npm install does not update itself.
+- The plugin is published to npm as `@armoriq/armoropencode`. When a release is cut, the Release workflow publishes that version to npm, with provenance, once its GitHub release exists. It publishes the commit the release tag names, never a later one, and it runs in the `npm-publish` environment through npm trusted publishing, so no long-lived token is stored. The first publish, before the package exists on npm, takes a token scoped to this package from that environment's `NPM_TOKEN` secret, which is revoked afterwards. `opencode plugin add @armoriq/armoropencode` installs it on OpenCode 2, and `"plugin": ["@armoriq/armoropencode"]` on OpenCode 1. An npm install does not update itself.
 
 ### Added
 - Workspace Monitor. Signed in, the plugin follows the mode set on the Tools Monitor page: Quiet (the default) runs every call and records on its audit row what Block would have done (`would_be`, `would_be_code`, `would_be_reason`); Show in chat also shows a notice for each such call; Block enforces as before. In Quiet and Show in chat no intent plan is required, no approval request is filed and a backend outage blocks nothing. `ARMORIQ_ORG_MODE=enforce` forces Block on one machine. Requests send `X-ArmorIQ-Monitor-Aware: 1`.
