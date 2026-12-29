@@ -46,10 +46,9 @@ describe("intent scenario against a logging stub backend", () => {
     expect(stub.requests.length).toBe(before);
   });
 
-  test("a revision with a reason re-anchors the session's token onto the new plan and audits a held row", async () => {
+  test("a revision with a reason re-anchors the session's token onto the new plan and sends no audit row", async () => {
     rt.sessions.beginMessage(sid("A"), "m2");
     const before = stub.requests.length;
-    const oldHash = rt.sessions.get(sid("A")).plan!.hash;
     const reply = await registerPlan(rt, ctx("A", "m2"), planArgs("bash", "write"), "need to write the report");
     expect(reply).toStartWith("Intent revised (revision 2): 2 steps.");
     const sent = stub.requests.slice(before);
@@ -58,15 +57,7 @@ describe("intent scenario against a logging stub backend", () => {
     expect(sent[0]!.body.newPlan.steps.map((s: any) => s.tool)).toEqual(["bash", "write"]);
 
     const plan = rt.sessions.get(sid("A")).plan!;
-    expect(rt.auditRows).toEqual([
-      expect.objectContaining({
-        status: "held",
-        session_id: "A",
-        step_index: -1,
-        tool: "register_intent_plan",
-        input: expect.objectContaining({ old_plan_id: "plan-1", old_plan_hash: oldHash, new_plan_hash: plan.hash, reason: "need to write the report" }),
-      }),
-    ]);
+    expect(rt.auditRows).toEqual([]);
     expect(plan.id).toBe("plan-1");
     expect(callDecision("A", "write")).toEqual({ kind: "allow", stepIndex: 1, paramMismatch: false });
   });

@@ -150,7 +150,7 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
   );
 
   test(
-    "a revision in the same message re-anchors the token, and the model's reason is audited",
+    "a revision in the same message re-anchors the token, and every audit row carries a status ArmorIQ accepts",
     async () => {
       backend.reset();
       const revised = { ...plan("bash", "write"), args: { ...plan("bash", "write").args, reason: "also need to write the summary" } };
@@ -160,7 +160,8 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
       expect(reanchor).toHaveLength(1);
       expect((reanchor[0]?.body as any).token).toBe("jwt-1");
       const rows = backend.requests().filter((r) => r.path === "/v1/audit").flatMap((r: any) => r.body.rows);
-      expect(rows.find((r: any) => r.action === "plan_revision")?.input?.reason).toBe("also need to write the summary");
+      expect(rows.filter((r: any) => r.action === "plan_revision")).toEqual([]);
+      expect(rows.map((r: any) => r.status).filter((s: string) => !["success", "failed", "error", "blocked"].includes(s))).toEqual([]);
     },
     TIMEOUT,
   );
