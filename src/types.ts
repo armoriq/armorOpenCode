@@ -21,7 +21,6 @@ export type DenyCode =
   | "intent_drift"
   | "intent_token_expired"
   | "backend_denied_tool"
-  | "account_revoked"
   | "billing_blocked"
   | "own_tool_shadowed"
   | "backend_unreachable"
@@ -72,22 +71,14 @@ export type Plan = {
   registeredInMessage: string;
 };
 
-// The signed token object the mint returned for the plan; the trust routes accept only this one.
-export type IntentToken = Readonly<Record<string, unknown>>;
+export type ActiveToken = {
+  status: "active";
+  jwt: string;
+  expiresAt: number;
+  deniedTools: ReadonlySet<string>;
+};
 
-export type Token =
-  | {
-      status: "active";
-      jwt: string;
-      intent: IntentToken;
-      expiresAt: number;
-      deniedTools: ReadonlySet<string>;
-      heldTools: ReadonlySet<string>;
-    }
-  | { status: "refused"; code: "account_revoked" | "billing_blocked" }
-  | { status: "pending" };
-
-export type ActiveToken = Extract<Token, { status: "active" }>;
+export type Token = ActiveToken | { status: "pending" };
 
 export type Session = {
   id: SessionID;

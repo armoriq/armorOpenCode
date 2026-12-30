@@ -51,7 +51,6 @@ function status(rt: Runtime, id: SessionID): string {
   }
   const t = root.token;
   if (!t) lines.push("Token: none");
-  else if (t.status === "refused") lines.push(`Token: refused (${t.code})`);
   else if (t.status === "pending") lines.push("Token: being issued");
   else {
     const left = Math.round((t.expiresAt - Date.now()) / 1000);

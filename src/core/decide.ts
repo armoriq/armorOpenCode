@@ -91,15 +91,8 @@ function afterPolicy(input: DecideInput, policyHold: Decision | null): Decision 
   if (READ_ONLY_TOOLS.has(call.tool)) {
     if (token?.status === "active" && now < token.expiresAt) {
       if (token.deniedTools.has(call.tool)) return deny("backend_denied_tool", `ArmorIQ denied ${call.tool} for this plan`);
-      if (token.heldTools.has(call.tool)) return { kind: "hold", ruleId: null, reason: `ArmorIQ holds ${call.tool} for approval` };
     }
     return policyHold ?? { kind: "allow", stepIndex: null, paramMismatch: false };
-  }
-
-  if (token?.status === "refused") {
-    return token.code === "account_revoked"
-      ? deny("account_revoked", "the ArmorIQ API key was revoked; run `armoriq login` again")
-      : deny("billing_blocked", "the ArmorIQ subscription is inactive or over quota");
   }
 
   const plan = root.plan;
@@ -127,7 +120,6 @@ function afterPolicy(input: DecideInput, policyHold: Decision | null): Decision 
   if (named(token.deniedTools)) {
     return deny("backend_denied_tool", `ArmorIQ denied ${call.tool} for this plan`);
   }
-  if (named(token.heldTools)) return { kind: "hold", ruleId: null, reason: `ArmorIQ holds ${call.tool} for approval` };
   if (policyHold) return policyHold;
 
   return { kind: "allow", stepIndex: check.stepIndex, paramMismatch: check.paramMismatch };
