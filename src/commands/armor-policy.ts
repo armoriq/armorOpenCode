@@ -19,20 +19,26 @@ export type PolicyVerb =
   | { cmd: "confirm" | "cancel"; id: string }
   | { cmd: "invalid"; message: string };
 
+export type PolicyContext = { now?: number; modeNote?: string | null };
+
 type Proposal = { id: string; reason: string; baseVersion: string; proposalHash: string; document: Record<string, unknown>; expiresAt: number };
 
 const EFFECT_WORDS: Record<string, PolicyEffect> = { allow: "permit", permit: "permit", deny: "forbid", block: "forbid", forbid: "forbid", hold: "require_approval", ask: "require_approval" };
 const DEFAULT_WORDS: Record<string, DefaultDecision> = { allow: "allow", deny: "deny", block: "deny", hold: "hold", ask: "hold" };
 const EFFECT_LABEL: Record<PolicyEffect, string> = { permit: "allow", forbid: "deny", require_approval: "hold" };
-const TOOL_NAME = /^[A-Za-z0-9_.:*-]+$/;
-const ADD_USAGE = "Usage: /armor policy add allow|deny|hold <tool>[, <tool>] [deny|... <tool>]";
+const TOOL_NAME = /^(?:\*|[A-Za-z0-9_.:-]+)$/;
+const ADD_USAGE = [
+  "Usage: /armor policy add allow|deny|hold <tool>[, <tool>] [deny|... <tool>]",
+  "A tool is a full name such as bash, webfetch or github_create_issue, or * for every tool. A * inside a name is not supported.",
+].join("\n");
 
+const NETWORK_TOOLS = new Set(["webfetch", "websearch"]);
 const tools = (names: Iterable<string>, effect: PolicyEffect) => [...names].map((tool) => ({ effect, tool }));
 
 const TEMPLATES: Record<string, { decision: DefaultDecision; rules: RuleSpec[] }> = {
   "all-allow": { decision: "allow", rules: [] },
   lockdown: { decision: "hold", rules: [] },
-  "strict-read-only": { decision: "deny", rules: [...tools(READ_ONLY_TOOLS, "permit"), ...tools(["bash"], "require_approval")] },
+  "strict-read-only": { decision: "deny", rules: [...tools([...READ_ONLY_TOOLS].filter((t) => !NETWORK_TOOLS.has(t)), "permit"), ...tools(["bash"], "require_approval")] },
   balanced: { decision: "allow", rules: tools(["bash", "edit", "write"], "require_approval") },
 };
 
@@ -167,6 +173,12 @@ function proposed(verb: PolicyVerb, base: Loaded): PolicyIr | string {
   return "";
 }
 
+function unmatchedLine(ir: PolicyIr): string {
+  const all = ir.statements.find((s) => isCatchAll(s) && s.effect !== "permit");
+  if (all) return `${all.id} matches every tool, so every tool is ${all.effect === "forbid" ? "denied" : "held"}.`;
+  return ir.defaults.decision === "allow" || ir.statements.some(isCatchAll) ? "Unmatched tools stay allowed." : "";
+}
+
 function stage(file: string, verb: PolicyVerb, reason: string, now: number): string {
   const base = load(file);
   const next = proposed(verb, base);
@@ -179,7 +191,7 @@ function stage(file: string, verb: PolicyVerb, reason: string, now: number): str
   return [
     `Staged ${proposal.id}: ${reason}`,
     current ? diff(current, next) : lines(next).map((l) => `+ ${l}`).join("\n"),
-    next.defaults.decision === "allow" ? "Unmatched tools stay allowed." : "",
+    unmatchedLine(next),
     `Apply with /armor policy confirm ${proposal.id}, or discard with /armor policy cancel. It expires in 30 minutes.`,
   ].filter(Boolean).join("\n");
 }
@@ -200,7 +212,14 @@ function confirm(file: string, id: string, now: number): string {
   return `Applied ${proposal.id}: ${proposal.reason}. Policy hash ${compiled.policy.hash}. The guard picks it up within a second.`;
 }
 
-export function runPolicyVerb(verb: PolicyVerb, file: string, now = Date.now()): string {
+export function runPolicyVerb(verb: PolicyVerb, file: string, ctx: PolicyContext = {}): string {
+  const reply = answer(verb, file, ctx.now ?? Date.now());
+  return ctx.modeNote && NAMES_MODE.has(verb.cmd) && /^(?:Staged|Applied|Local policy)/.test(reply) ? `${reply}\n${ctx.modeNote}` : reply;
+}
+
+const NAMES_MODE = new Set<PolicyVerb["cmd"]>(["add", "default", "template", "confirm", "list"]);
+
+function answer(verb: PolicyVerb, file: string, now: number): string {
   switch (verb.cmd) {
     case "invalid":
       return verb.message;

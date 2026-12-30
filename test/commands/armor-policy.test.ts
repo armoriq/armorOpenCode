@@ -3,16 +3,19 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { parsePolicyVerb, PROPOSAL_TTL_MS, runPolicyVerb } from "../../src/commands/armor-policy.ts";
+import { modeNote } from "../../src/commands/armor.ts";
+import type { Runtime } from "../../src/runtime.ts";
+import type { Login } from "../../src/types.ts";
 import { compilePolicy } from "../../src/core/policy.ts";
 import type { SessionID } from "../../src/types.ts";
 
 const fresh = () => path.join(mkdtempSync(path.join(tmpdir(), "armor-policy-")), "armoropencode", "policy.json");
-const run = (file: string, text: string, now?: number) => runPolicyVerb(parsePolicyVerb(text.split(" "))!, file, now);
+const run = (file: string, text: string, now?: number, modeNote?: string) => runPolicyVerb(parsePolicyVerb(text.split(" "))!, file, { now, modeNote });
 const stagedId = (reply: string) => /Staged (pol_[0-9a-f]{8})/.exec(reply)![1]!;
-const evaluate = (file: string, tool: string) => {
+const evaluate = (file: string, tool: string, args: Record<string, unknown> = { command: "ls" }) => {
   const compiled = compilePolicy(JSON.parse(readFileSync(file, "utf8")));
   if (!compiled.ok) throw new Error(compiled.error);
-  return compiled.policy.evaluate({ sessionId: "s" as SessionID, callId: "c", tool, args: { command: "ls" } }).effect;
+  return compiled.policy.evaluate({ sessionId: "s" as SessionID, callId: "c", tool, args }).effect;
 };
 
 describe("parsePolicyVerb", () => {
@@ -113,5 +116,75 @@ describe("staging and confirm", () => {
     run(file, `confirm ${stagedId(run(file, "template balanced"))}`);
     expect(evaluate(file, "write")).toBe("require_approval");
     expect(JSON.parse(readFileSync(file, "utf8")).schemaVersion).toBe("armor.policy.v1");
+  });
+});
+
+describe("replies name a mode that does not block", () => {
+  const login = { backend: "http://127.0.0.1:9", apiKey: "ak", userId: "u", orgId: "o" } as Login;
+  const rtIn = (mode: "enforce" | "monitor", signedIn: boolean, notices = false) =>
+    ({ mode: () => mode, login: () => (signedIn ? login : null), org: { current: () => ({ mode: mode === "enforce" ? "enforce" : "shadow", notices }) } }) as unknown as Runtime;
+
+  test("Quiet, Show in chat and signed out are named; Block is not", () => {
+    expect(modeNote(rtIn("monitor", true))).toContain("in Quiet");
+    expect(modeNote(rtIn("monitor", true, true))).toContain("in Show in chat");
+    expect(modeNote(rtIn("monitor", false))).toContain("not signed in");
+    expect(modeNote(rtIn("enforce", true))).toBeNull();
+  });
+
+  test("in Quiet the add, default, template, confirm and list replies name the mode", () => {
+    const file = fresh();
+    const quiet = modeNote(rtIn("monitor", true))!;
+    const staged = run(file, "add deny bash", undefined, quiet);
+    expect(staged).toContain("This workspace is in Quiet");
+    expect(run(file, `confirm ${stagedId(staged)}`, undefined, quiet)).toMatch(/^Applied[^]*in Quiet, so a rule here is only logged and blocks nothing/);
+    expect(run(file, "list", undefined, quiet)).toContain("in Quiet");
+    expect(run(file, "default deny", undefined, quiet)).toContain("in Quiet");
+    expect(run(file, "template balanced", undefined, quiet)).toContain("in Quiet");
+    expect(run(file, "confirm pol_nope", undefined, quiet)).not.toContain("Quiet");
+  });
+
+  test("in Block the confirm reply does not name a mode", () => {
+    const file = fresh();
+    const note = modeNote(rtIn("enforce", true)) ?? undefined;
+    const reply = run(file, `confirm ${stagedId(run(file, "add deny bash", undefined, note))}`, undefined, note);
+    expect(reply).toStartWith("Applied");
+    expect(reply).not.toContain("blocks nothing");
+  });
+});
+
+describe("tool names and templates", () => {
+  test("a * inside a name is refused with the valid forms; a bare * is accepted", () => {
+    const refused = parsePolicyVerb(["add", "deny", "github_*"]);
+    expect(refused).toMatchObject({ cmd: "invalid" });
+    expect((refused as { message: string }).message).toContain("or * for every tool");
+    expect(parsePolicyVerb(["add", "deny", "*bash"])).toMatchObject({ cmd: "invalid" });
+    expect(parsePolicyVerb(["add", "deny", "*"])).toEqual({ cmd: "add", rules: [{ effect: "forbid", tool: "*" }] });
+  });
+
+  test("default deny removes the built-in allow-all rule", () => {
+    const file = fresh();
+    expect(run(file, "list")).toContain("allow *");
+    const staged = run(file, "default deny");
+    expect(staged).toContain("- allow-all: allow *");
+    run(file, `confirm ${stagedId(staged)}`);
+    expect(run(file, "list")).not.toContain("allow *");
+    expect(evaluate(file, "read")).toBe("forbid");
+  });
+
+  test("add deny * does not say unmatched tools stay allowed", () => {
+    const file = fresh();
+    run(file, `confirm ${stagedId(run(file, "default deny"))}`);
+    const staged = run(file, "add deny *");
+    expect(staged).not.toContain("Unmatched tools stay allowed");
+    expect(staged).toContain("matches every tool, so every tool is denied");
+    expect(run(fresh(), "add deny bash")).toContain("Unmatched tools stay allowed");
+  });
+
+  test("strict-read-only does not allow webfetch or websearch", () => {
+    const file = fresh();
+    run(file, `confirm ${stagedId(run(file, "template strict-read-only"))}`);
+    expect(evaluate(file, "webfetch", { url: "https://example.com" })).toBe("forbid");
+    expect(evaluate(file, "websearch", { query: "x" })).toBe("forbid");
+    expect(evaluate(file, "grep")).toBe("permit");
   });
 });
