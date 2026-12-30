@@ -15,10 +15,12 @@ const USAGE = [
   ...POLICY_USAGE,
 ].join("\n");
 
+export const isArmorCommand = (text: string): boolean => /^\/armor(?:\s|$)/i.test(text.trim());
+
 // Returns the reply for an /armor command, or null when the text is not one.
 export function handleArmorCommand(text: string, sessionId: string, rt: Runtime): string | null {
+  if (!isArmorCommand(text)) return null;
   const trimmed = text.trim();
-  if (!/^\/armor(?:\s|$)/i.test(trimmed)) return null;
   const [sub = "status", ...args] = trimmed.slice("/armor".length).split(/\s+/).filter(Boolean);
   const id = sessionId as SessionID;
   const command = sub.toLowerCase();

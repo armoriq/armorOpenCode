@@ -1,6 +1,6 @@
 // The surface a host adapter (src/hosts/<major>) drives. Hosts translate their plugin API into these
 // calls and never reach into the runtime directly, so V1 and V2 share one enforcement path.
-import { handleArmorCommand } from "./commands/armor.ts";
+import { handleArmorCommand, isArmorCommand } from "./commands/armor.ts";
 import { acquireRuntime, releaseRuntime, type NoticeListener, type Runtime } from "./runtime.ts";
 import { INTENT_DIRECTIVE, noteOwnExecute, noteToolAfter, noteToolBefore, policyRead, reanchorPlan, registerPlan, revokeCurrent } from "./tools/intent.ts";
 import type { Log, SessionID, StepTokens, ToolCall } from "./types.ts";
@@ -74,7 +74,7 @@ export function hostFor(rt: Runtime, log: Log, release: () => Promise<void> = as
     },
     userPrompt({ sessionId, messageId, text }) {
       rt.userMessage(sessionId, messageId, text);
-      if (handleArmorCommand(text, sessionId, rt) !== null) log.info("armor command", { sessionID: sessionId });
+      if (isArmorCommand(text)) log.info("armor command", { sessionID: sessionId });
     },
     systemDirective: () => (rt.mode() === "enforce" && INTENT_DIRECTIVE ? INTENT_DIRECTIVE : null),
     armorCommand: (sessionId, args) => handleArmorCommand(`/armor ${args}`, sessionId, rt) ?? "",
