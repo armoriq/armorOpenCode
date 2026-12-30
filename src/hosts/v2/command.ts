@@ -18,7 +18,7 @@ export async function registerArmorCommand(ctx: CommandContext, host: ArmorHost)
       name: ARMOR_COMMAND,
       description: "ArmorIQ status and policy (answered locally)",
       execute: async ({ sessionID, prompt }) => {
-        const reply = host.armorCommand(sid(sessionID), prompt.text);
+        const reply = await host.armorCommand(sid(sessionID), prompt.text);
         try {
           const message = await ctx.session.synthetic({ sessionID, text: ARMOR_REPLY_NOTE, description: reply, resume: false });
           const id = typeof message === "object" && message !== null && "id" in message ? message.id : undefined;

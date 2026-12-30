@@ -195,6 +195,6 @@ describe("backend unreachable while signed in (AC-11)", () => {
     expect((await attempt(host, "write", "c6", { filePath: "/repo/a.ts" })).outcome).toContain("[login_required]");
     expect((await attempt(host, "read", "c7", { filePath: "/repo/a.ts" })).outcome).not.toBe("allow");
     const { handleArmorCommand } = await import("../src/commands/armor.ts");
-    expect(handleArmorCommand("/armor status", sid, rt)).toContain("Login: the saved API key was rejected, so only read calls run");
+    expect(await handleArmorCommand("/armor status", sid, rt)).toContain("Login: the saved API key was rejected, so only read calls run");
   });
 });

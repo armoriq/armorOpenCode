@@ -70,8 +70,8 @@ describe("ArmorHost over the runtime", () => {
 
   test("armorCommand answers status and policy locally", async () => {
     const { host } = await recordingRuntime(login);
-    expect(host.armorCommand(sid("s"), "")).toContain("ArmorIQ mode: enforce");
-    expect(host.armorCommand(sid("s"), "policy bash")).toContain("bash: permit");
+    expect(await host.armorCommand(sid("s"), "")).toContain("ArmorIQ mode: enforce");
+    expect(await host.armorCommand(sid("s"), "policy bash")).toContain("bash: permit");
   });
 
   test("a denied call stops before the own-tool bookkeeping, so it is never taken for a shadowed tool", async () => {

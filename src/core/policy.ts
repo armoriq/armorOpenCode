@@ -302,7 +302,7 @@ export function canonicalPolicyHash(ir: PolicyIr): string {
 
 type Fields = {
   call: ToolCall;
-  bash: { raw: string; program: string; hasWriteRedirection: boolean } | null;
+  bash: { raw: string; programs: string[]; hasWriteRedirection: boolean } | null;
   filePath: string | null;
   host: string | null;
 };
@@ -311,15 +311,87 @@ function str(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-// ArmorClaude parseBashCommand, without split(/\s+/) over the whole command.
+const COMMAND_END = new Set([..."\n;|&()<>`"]);
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+const PASS_THROUGH = new Set(["command", "exec", "nohup", "builtin", "time"]);
+const MAX_WRAPPERS = 8;
+
+function firstCommandWords(text: string): string[] {
+  const words: string[] = [];
+  let word = "";
+  let started = false;
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      else word += c;
+    } else if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === "\\" && i + 1 < text.length) word += text[++i];
+      else word += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      started = true;
+    } else if (c === "\\" && i + 1 < text.length) {
+      word += text[++i];
+      started = true;
+    } else if (c === " " || c === "\t") {
+      if (started) words.push(word);
+      word = "";
+      started = false;
+    } else if (COMMAND_END.has(c)) break;
+    else {
+      word += c;
+      started = true;
+    }
+  }
+  if (started) words.push(word);
+  return words;
+}
+
+export function shellPrograms(command: string, depth = 0): string[] {
+  const words = firstCommandWords(command);
+  const out: string[] = [];
+  let i = 0;
+  while (i < words.length && depth + out.length < MAX_WRAPPERS) {
+    while (i < words.length && ASSIGNMENT.test(words[i]!)) i++;
+    if (i >= words.length) break;
+    const program = words[i++]!.slice(words[i - 1]!.lastIndexOf("/") + 1).toLowerCase();
+    out.push(program);
+    if (program === "env") {
+      for (; i < words.length; i++) {
+        const w = words[i]!;
+        if (w === "-S" || w === "--split-string") return [...out, ...shellPrograms(words[i + 1] ?? "", depth + out.length)];
+        if (w.startsWith("-S")) return [...out, ...shellPrograms(w.slice(2), depth + out.length)];
+        if (w === "-u" || w === "-C" || w === "--unset" || w === "--chdir") i++;
+        else if (w === "--") {
+          i++;
+          break;
+        } else if (!w.startsWith("-") && !ASSIGNMENT.test(w)) break;
+      }
+    } else if (PASS_THROUGH.has(program)) {
+      for (; i < words.length && words[i]!.startsWith("-"); i++) if (words[i] === "-a") i++;
+    } else if (SHELLS.has(program)) {
+      let script = false;
+      for (; i < words.length && /^[-+]/.test(words[i]!); i++) {
+        if (/^-[A-Za-z]*c[A-Za-z]*$/.test(words[i]!)) script = true;
+        else if (words[i] === "-o" || words[i] === "+o") i++;
+      }
+      if (script && i < words.length) out.push(...shellPrograms(words[i]!, depth + out.length));
+      break;
+    } else break;
+  }
+  return out;
+}
+
 function bashFields(f: Fields): NonNullable<Fields["bash"]> {
   if (f.bash) return f.bash;
   const raw = str(f.call.args.command).trim();
-  const withoutEnv = raw.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]+\s+)*/, "");
-  const program = (/^\S*/.exec(withoutEnv)?.[0] ?? "").replace(/^["'`]+|["'`]+$/g, "");
   f.bash = {
     raw,
-    program,
+    programs: shellPrograms(raw),
     hasWriteRedirection: /(^|[^<])>{1,2}|\btee\b|\bsed\s+-i\b|\btruncate\b|\bdd\b/.test(raw),
   };
   return f.bash;
@@ -363,8 +435,6 @@ function toolNameCandidates(tool: string): string[] {
 
 function fieldValue(field: string, f: Fields): unknown {
   switch (field) {
-    case "bash.program":
-      return bashFields(f).program;
     case "bash.raw":
       return bashFields(f).raw;
     case "bash.hasWriteRedirection":
@@ -410,6 +480,7 @@ function testPredicate(op: string, value: Json, where: string): ((actual: unknow
 function multiValued(field: string): ((f: Fields) => string[]) | null {
   if (field === "tool.name") return (f) => toolNameCandidates(f.call.tool);
   if (field === "mcp.server") return (f) => mcpServerCandidates(f.call.tool);
+  if (field === "bash.program") return (f) => bashFields(f).programs;
   return null;
 }
 
@@ -428,7 +499,10 @@ function compileCondition(condition: Condition, where: string): Predicate | stri
   const negated = op === "not_in" || op === "not_matches";
   const many = multiValued(field);
   let value = condition.value;
-  if (many && (op === "eq" || op === "in" || op === "not_in")) {
+  if (field === "bash.program") {
+    const lower = (v: Json) => (typeof v === "string" ? v.toLowerCase() : v);
+    value = Array.isArray(value) ? value.map(lower) : lower(value);
+  } else if (many && (op === "eq" || op === "in" || op === "not_in")) {
     value = expectedNames(field, value);
     if (op === "eq") return compileCondition({ field, op: "in", value }, where);
   }

@@ -1,6 +1,7 @@
 // The surface a host adapter (src/hosts/<major>) drives. Hosts translate their plugin API into these
 // calls and never reach into the runtime directly, so V1 and V2 share one enforcement path.
 import { handleArmorCommand, isArmorCommand } from "./commands/armor.ts";
+import { nativeConfirmDialog, noDialog, type ConfirmDialog } from "./commands/dialog.ts";
 import { acquireRuntime, releaseRuntime, type NoticeListener, type Runtime } from "./runtime.ts";
 import { INTENT_DIRECTIVE, noteOwnExecute, noteToolAfter, noteToolBefore, policyRead, reanchorPlan, registerPlan, revokeCurrent } from "./tools/intent.ts";
 import type { Log, SessionID, StepTokens, ToolCall } from "./types.ts";
@@ -35,7 +36,7 @@ export interface ArmorHost {
   toolFailed(call: Pick<ToolCall, "callId" | "tool">, error: string): void;
   userPrompt(prompt: { sessionId: SessionID; messageId: string; text: string }): void;
   systemDirective(sessionId: SessionID): string | null;
-  armorCommand(sessionId: SessionID, args: string): string;
+  armorCommand(sessionId: SessionID, args: string): Promise<string>;
   event(event: HostEvent): void;
   // True once this instance's runtime opened the session: a prompt or tool call reached it here.
   hasSession(sessionId: SessionID): boolean;
@@ -46,11 +47,11 @@ export interface ArmorHost {
 }
 
 export function acquireHost(log: Log, backend?: string): ArmorHost {
-  return hostFor(acquireRuntime(log, backend), log, releaseRuntime);
+  return hostFor(acquireRuntime(log, backend), log, releaseRuntime, nativeConfirmDialog());
 }
 
 // The runtime is shared across plugin instances; log stays per instance so each host logs to its own client.
-export function hostFor(rt: Runtime, log: Log, release: () => Promise<void> = async () => {}): ArmorHost {
+export function hostFor(rt: Runtime, log: Log, release: () => Promise<void> = async () => {}, dialog: ConfirmDialog = noDialog): ArmorHost {
   const ctx = (call: OwnToolCall) => {
     if (call.callId !== null) noteOwnExecute(rt, call.callId);
     return { sessionID: call.sessionId, messageID: call.messageId };
@@ -77,7 +78,7 @@ export function hostFor(rt: Runtime, log: Log, release: () => Promise<void> = as
       if (isArmorCommand(text)) log.info("armor command", { sessionID: sessionId });
     },
     systemDirective: () => (rt.mode() === "enforce" && INTENT_DIRECTIVE ? INTENT_DIRECTIVE : null),
-    armorCommand: (sessionId, args) => handleArmorCommand(`/armor ${args}`, sessionId, rt) ?? "",
+    armorCommand: async (sessionId, args) => (await handleArmorCommand(`/armor ${args}`, sessionId, rt, dialog)) ?? "",
     event(e) {
       switch (e.kind) {
         case "session_created":

@@ -5,6 +5,7 @@ import { policyRead } from "../tools/intent.ts";
 import type { BundleState } from "../state/policy-bundle.ts";
 import type { SessionID } from "../types.ts";
 import { parsePolicyVerb, POLICY_USAGE, runPolicyVerb } from "./armor-policy.ts";
+import type { ConfirmDialog } from "./dialog.ts";
 
 export const ARMOR_COMMAND = "armor";
 
@@ -18,7 +19,7 @@ const USAGE = [
 export const isArmorCommand = (text: string): boolean => /^\/armor(?:\s|$)/i.test(text.trim());
 
 // Returns the reply for an /armor command, or null when the text is not one.
-export function handleArmorCommand(text: string, sessionId: string, rt: Runtime): string | null {
+export async function handleArmorCommand(text: string, sessionId: string, rt: Runtime, dialog?: ConfirmDialog): Promise<string | null> {
   if (!isArmorCommand(text)) return null;
   const trimmed = text.trim();
   const [sub = "status", ...args] = trimmed.slice("/armor".length).split(/\s+/).filter(Boolean);
@@ -27,7 +28,7 @@ export function handleArmorCommand(text: string, sessionId: string, rt: Runtime)
   if (command === "status" && args.length === 0) return status(rt, id);
   if (command !== "policy") return USAGE;
   const verb = parsePolicyVerb(args);
-  if (verb) return runPolicyVerb(verb, POLICY_FILE, { modeNote: modeNote(rt) });
+  if (verb) return runPolicyVerb(verb, POLICY_FILE, { modeNote: modeNote(rt), dialog });
   return args.length > 1 ? USAGE : policyRead(rt, id, args[0]);
 }
 
