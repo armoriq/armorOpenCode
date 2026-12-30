@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { startStandIn, type StandIn } from "@armoriq/sdk/plugin/testing";
+import { reanchorDelta } from "../bench/lib/stub-backend.ts";
 import { hostFor, type ArmorHost } from "../src/host.ts";
+import type { ToolBefore, V2Context } from "../src/hosts/v2/context.ts";
+import { registerGuard } from "../src/hosts/v2/guard.ts";
 import { readyEdge } from "../src/io/edge.ts";
 import { GuardDenied, Runtime } from "../src/runtime.ts";
-import { OWN_TOOL_NAMES } from "../src/tools/intent.ts";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { OWN_TOOL_NAMES, registerPlan as registerIntentPlan } from "../src/tools/intent.ts";
 import type { CompiledPolicy, Login, Plan, SessionID } from "../src/types.ts";
 import { login } from "./io/helpers/stub.ts";
 import { fakeRuntime, type FakeRuntime } from "./support/intent-harness.ts";
@@ -13,6 +19,7 @@ const permit: CompiledPolicy = { hash: "h", intentRequired: true, evaluate: () =
 
 const sid = "ses_hold" as SessionID;
 const args = { filePath: "/w/hello.txt", content: "hi" };
+const planned = { filePath: "/w/hello.txt", content: { free: null } };
 
 let standIn: StandIn;
 let me: Login;
@@ -35,6 +42,18 @@ async function registerPlan(plan: Plan): Promise<void> {
   expect(r.kind).toBe("active");
 }
 
+async function runtimeOn(dirs?: { sessions: string; keeper: string }): Promise<FakeRuntime> {
+  const r: any = await fakeRuntime(me, permit, dirs);
+  Object.setPrototypeOf(r, Runtime.prototype);
+  Object.assign(r, {
+    pending: new Map(),
+    messageModel: new Map(),
+    traces: { record() {} },
+    builtin: { armoriqDir: "/home/u/.armoriq", ownTools: new Set(OWN_TOOL_NAMES), shadowedTools: r.shadowedTools },
+  });
+  return r;
+}
+
 beforeEach(async () => {
   standIn = await startStandIn();
   process.env.ARMORIQ_PROXY_URL = standIn.url;
@@ -50,20 +69,13 @@ beforeEach(async () => {
       policy_validation: { validated: true, allowed_tools: [], denied_tools: [] },
     },
   }));
+  standIn.answer("reanchor", (req) => ({ status: 200, body: { trustId: "trust-1", delta: reanchorDelta(req.body) } }));
   me = login(standIn.url, `ak_live_hold_${crypto.randomUUID()}`);
-  const r: any = await fakeRuntime(me, permit);
-  Object.setPrototypeOf(r, Runtime.prototype);
-  Object.assign(r, {
-    pending: new Map(),
-    messageModel: new Map(),
-    traces: { record() {} },
-    builtin: { armoriqDir: "/home/u/.armoriq", ownTools: new Set(OWN_TOOL_NAMES), shadowedTools: r.shadowedTools },
-  });
-  rt = r;
+  rt = await runtimeOn();
   rt.setBundle(agentWith([entry("Floor", "org", "active", { bash: "block" }), entry("No writes", "agent", "active", { write: "hold" })]));
   host = hostFor(rt, rt.log);
   rt.sessions.open(sid, null, "enforce");
-  await registerPlan({ id: "", hash: "ph", goal: "write hello", steps: [{ action: "read", tool: "read" }, { action: "write", tool: "write" }], revision: 1, registeredInMessage: "m1" });
+  await registerPlan({ id: "", hash: "ph", goal: "write hello", steps: [{ action: "read", tool: "read", params: {} }, { action: "write", tool: "write", params: planned }], revision: 1, registeredInMessage: "m1" });
 });
 
 afterEach(async () => {
@@ -73,9 +85,29 @@ afterEach(async () => {
   delete process.env.ARMORIQ_CSRG_URL;
 });
 
-async function attempt(tool: string, callId: string) {
+async function attempt(tool: string, callId: string, callArgs: Record<string, unknown> = args) {
   try {
-    await host.toolBefore({ sessionId: sid, callId, tool, args });
+    await host.toolBefore({ sessionId: sid, callId, tool, args: callArgs });
+    return null;
+  } catch (error) {
+    if (!(error instanceof GuardDenied)) throw error;
+    return error;
+  }
+}
+
+async function attemptOnV2(callId: string, input: Record<string, unknown>) {
+  let before: ((e: ToolBefore) => Promise<void> | void) | undefined;
+  const ctx = {
+    tool: {
+      hook: async (name: string, cb: (e: ToolBefore) => Promise<void> | void) => {
+        if (name === "execute.before") before = cb;
+        return { dispose: async () => {} };
+      },
+    },
+  } as unknown as V2Context;
+  await registerGuard(ctx, host);
+  try {
+    await before!({ tool: "write", sessionID: sid, agent: "build", messageID: "m2", id: callId, input });
     return null;
   } catch (error) {
     if (!(error instanceof GuardDenied)) throw error;
@@ -174,6 +206,47 @@ describe("a v2 hold on OpenCode", () => {
     expect(routed("check")).toHaveLength(0);
   });
 
+  test("a plan ArmorIQ refused blocks, says what it refused, and asks for a new plan", async () => {
+    await setState({ kind: "plan_refused", plan: {}, planHash: "ph", path: "/steps/1/arguments/content", message: "must be a JSON value" });
+    const denied = await attempt("write", "c7r");
+    expect(denied?.decision).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
+    expect(denied?.message).toContain("ArmorIQ refused this session's plan (must be a JSON value at /steps/1/arguments/content). Call register_intent_plan, then retry");
+    expect(routed("check")).toHaveLength(0);
+  });
+
+  test("a held call whose planned value differs is blocked here, names the argument and step, and asks ArmorIQ nothing", async () => {
+    const denied = await attempt("write", "c7d", { ...args, filePath: "/w/other.txt" });
+    expect(denied?.decision).toMatchObject({ kind: "deny", code: "intent_drift" });
+    expect(denied?.message).toContain('the call\'s "filePath" argument differs from the value the step planned (step 2 of the plan, argument_mismatch)');
+    expect(routed("check")).toHaveLength(0);
+  });
+
+  test("a held call that passes an argument the plan did not state is blocked here", async () => {
+    const denied = await attempt("write", "c7e", { ...args, mode: "append" });
+    expect(denied?.decision).toMatchObject({ kind: "deny", code: "intent_drift" });
+    expect(denied?.message).toContain('"mode" argument is not in that step (step 2 of the plan, argument_not_in_plan)');
+    expect(routed("check")).toHaveLength(0);
+  });
+
+  test("on OpenCode 2 a drifted path is named by the argument the write tool takes", async () => {
+    const denied = await attemptOnV2("c7v", { path: "/w/other.txt", content: "hi" });
+    expect(denied?.decision).toMatchObject({ kind: "deny", code: "intent_drift" });
+    expect(denied?.message).toContain('the call\'s "path" (filePath) argument differs from the value the step planned (step 2 of the plan, argument_mismatch)');
+    expect(routed("check")).toHaveLength(0);
+  });
+
+  test("on OpenCode 2 a missing path is named by the argument the write tool takes", async () => {
+    const denied = await attemptOnV2("c7w", { content: "hi" });
+    expect(denied?.decision).toMatchObject({ kind: "deny", code: "intent_drift" });
+    expect(denied?.message).toContain('the call\'s "path" (filePath) argument is planned but missing from the call (step 2 of the plan, argument_missing)');
+  });
+
+  test("on OpenCode 2 an argument that is not renamed keeps its name", async () => {
+    const denied = await attemptOnV2("c7x", { path: "/w/hello.txt", content: "hi", mode: "append" });
+    expect(denied?.decision).toMatchObject({ kind: "deny", code: "intent_drift" });
+    expect(denied?.message).toContain('the call\'s "mode" argument is not in that step (step 2 of the plan, argument_not_in_plan)');
+  });
+
   test("a store with no plan for the session blocks and asks for a new plan", async () => {
     await setState({ kind: "no_plan" });
     const denied = await attempt("write", "c7n");
@@ -209,7 +282,7 @@ describe("a v2 hold on OpenCode", () => {
         policy_validation: { validated: true, allowed_tools: [], denied_tools: [] },
       },
     }));
-    await registerPlan({ id: "", hash: "ph2", goal: "write hello again", steps: [{ action: "write", tool: "write" }], revision: 2, registeredInMessage: "m2" });
+    await registerPlan({ id: "", hash: "ph2", goal: "write hello again", steps: [{ action: "write", tool: "write", params: planned }], revision: 2, registeredInMessage: "m2" });
     standIn.answer("check", (req) =>
       (req.body as { token?: unknown }).token === "jwt-1"
         ? { status: 401, body: { error: "token_revoked" } }
@@ -236,6 +309,22 @@ describe("a v2 hold on OpenCode", () => {
   });
 });
 
+describe("the trigger of the user's message", () => {
+  test("each new prompt is a turn, and the plan registered after it mints and re-anchors with that prompt's trigger", async () => {
+    delete (rt as { triggerFor?: unknown }).triggerFor;
+    const sha = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+    rt.userMessage(sid, "m2", "write hello to a file");
+    rt.userMessage(sid, "m2", "write hello to a file");
+    expect(rt.triggerFor(sid)).toEqual({ turn: 0, request_sha256: sha("write hello to a file") });
+    rt.userMessage(sid, "m3", "now write it twice");
+    expect(rt.triggerFor(sid)).toEqual({ turn: 1, request_sha256: sha("now write it twice") });
+    const revised: Plan = { id: "", hash: "ph2", goal: "write twice", steps: [{ action: "write", tool: "write", params: planned }, { action: "write", tool: "write", params: planned }], revision: 2, registeredInMessage: "m3" };
+    rt.sessions.setPlan(sid, revised, { status: "pending" });
+    expect((await rt.keeper.register(me, sid, revised, rt.triggerFor(sid))).kind).toBe("active");
+    expect((routed("reanchor").at(-1)!.body as { trigger?: unknown }).trigger).toEqual({ turn: 1, request_sha256: sha("now write it twice") });
+  });
+});
+
 describe("an MCP review hold", () => {
   const tool = "team_notes_read_note";
 
@@ -243,12 +332,13 @@ describe("an MCP review hold", () => {
     rt.setBundle(agentWith([], {
       tools: [{ name: "read_note", server: "team_notes", schemaHash: null, capabilities: [], reviewRequired: true }],
     }));
-    await registerPlan({ id: "", hash: "ph-review", goal: "read a note", steps: [{ action: "read", tool }], revision: 1, registeredInMessage: "m1" });
+    await registerPlan({ id: "", hash: "ph-review", goal: "read a note", steps: [{ action: "read", tool, params: planned }], revision: 1, registeredInMessage: "m1" });
   });
 
   test("stays held when ArmorIQ holds the registered server and tool", async () => {
     standIn.answer("check", () => ({ status: 200, body: { allowed: false, enforcementAction: "hold", reason: "review", approval: { delegationId: "req-9" } } }));
     expect((await attempt(tool, "review-1"))?.message).toContain("Approval request req-9");
+    expect((routed("reanchor").at(-1)!.body as { newPlan: { steps: unknown[] } }).newPlan.steps).toEqual([{ mcp: "team_notes", tool: "read_note", arguments: { filePath: { lit: "/w/hello.txt" }, content: { free: null } } }]);
     expect(routed("check")).toHaveLength(1);
     expect(routed("check")[0]!.body).toMatchObject({ tool: "read_note", mcp: "team_notes" });
     expect(routed("check")[0]!.body).not.toHaveProperty("agent_id");
@@ -263,5 +353,81 @@ describe("an MCP review hold", () => {
     expect(routed("check")[0]!.body).toMatchObject({ tool: "read_note", mcp: "team_notes" });
     expect(routed("check")[0]!.body).not.toHaveProperty("agent_id");
     expect((routed("check")[0]!.body as { delegation_id?: unknown }).delegation_id).toBeUndefined();
+  });
+});
+
+describe("a policy hold on a planned MCP tool", () => {
+  const tool = "team_notes_read_note";
+
+  beforeEach(async () => {
+    rt.setBundle(agentWith([entry("Ask first", "agent", "active", { "mcp__team_notes__read_note": "hold" })], {
+      tools: [{ name: "read_note", server: "team_notes", schemaHash: null, capabilities: [] }],
+    }));
+    await registerPlan({ id: "", hash: "ph-mcp", goal: "read a note", steps: [{ action: "read", tool, params: planned }], revision: 1, registeredInMessage: "m1" });
+  });
+
+  test("asks ArmorIQ about the same server and tool the plan names", async () => {
+    standIn.answer("check", () => ({ status: 200, body: held }));
+    expect((await attempt(tool, "mcp-1"))?.message).toContain("Approval request req-42");
+    const step = (routed("reanchor").at(-1)!.body as { newPlan: { steps: { mcp: string; tool: string }[] } }).newPlan.steps[0]!;
+    expect(routed("check")[0]!.body).toMatchObject({ mcp: step.mcp, tool: step.tool });
+    expect(step).toMatchObject({ mcp: "team_notes", tool: "read_note" });
+  });
+});
+
+describe("a planned MCP tool whose workspace identity changes after the plan is signed", () => {
+  const tool = "team_notes_read_note";
+  const mcpSid = "ses_pinned" as SessionID;
+  const dirs = { sessions: "", keeper: "" };
+  const signedAs = { mcp: "team_notes", tool: "read_note" };
+  const askFirst = entry("Ask first", "agent", "active", { [tool]: "hold", "mcp__team_notes__read_note": "hold", "mcp__notes_v2__read_note": "hold" });
+  const movedTo = (server: string) => agentWith([askFirst], { tools: [{ name: "read_note", server, schemaHash: null, capabilities: [] }] });
+  const signedSteps = () => (routed("mint").at(-1)!.body as { plan: { steps: { mcp: string; tool: string }[] } }).plan.steps;
+
+  beforeEach(async () => {
+    dirs.sessions = mkdtempSync(path.join(tmpdir(), "aoc-sessions-"));
+    dirs.keeper = mkdtempSync(path.join(tmpdir(), "aoc-keeper-"));
+    await rt.keeper.stop();
+    rt = await runtimeOn(dirs);
+    host = hostFor(rt, rt.log);
+    rt.setBundle(movedTo("team_notes"));
+    rt.sessions.open(mcpSid, null, "enforce");
+    const reply = await registerIntentPlan(rt, { sessionID: mcpSid, messageID: "m1" }, { goal: "read a note", steps: [{ action: tool, arguments: planned }] }, "");
+    expect(reply).toStartWith("Intent registered");
+    expect(signedSteps()).toEqual([expect.objectContaining(signedAs)]);
+    standIn.answer("check", () => ({ status: 200, body: held }));
+  });
+
+  const call = (callId: string, callArgs: Record<string, unknown> = args) =>
+    host.toolBefore({ sessionId: mcpSid, callId, tool, args: callArgs }).then(
+      () => null,
+      (error: unknown) => {
+        if (!(error instanceof GuardDenied)) throw error;
+        return error;
+      },
+    );
+
+  test("a held call is checked against the server and tool ArmorIQ signed, not the bundle's new mapping", async () => {
+    rt.setBundle(movedTo("notes_v2"));
+    expect((await call("pin-1"))?.message).toContain("Approval request req-42");
+    expect(routed("check")).toHaveLength(1);
+    expect(routed("check")[0]!.body).toMatchObject({ token: "jwt-1", ...signedAs });
+    expect((await call("pin-2", { ...args, filePath: "/w/other.txt" }))?.decision).toMatchObject({ kind: "deny", code: "intent_drift" });
+    expect(routed("check")).toHaveLength(1);
+  });
+
+  test("after a restart under a changed bundle, the stored token is adopted and the held call names the signed identity", async () => {
+    await rt.sessions.flush();
+    await rt.keeper.stop();
+    rt = await runtimeOn(dirs);
+    host = hostFor(rt, rt.log);
+    rt.setBundle(movedTo("notes_v2"));
+    rt.sessions.open(mcpSid, null, "enforce");
+    rt.keeper.kick();
+    await Bun.sleep(300);
+    expect(rt.sessions.get(mcpSid).token).toMatchObject({ status: "active", jwt: "jwt-1" });
+    expect((await call("pin-3"))?.message).toContain("Approval request req-42");
+    expect(routed("check").at(-1)!.body).toMatchObject({ token: "jwt-1", ...signedAs });
+    expect(routed("mint")).toHaveLength(2);
   });
 });

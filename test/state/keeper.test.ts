@@ -2,8 +2,9 @@ import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startStandIn, type StandIn } from "@armoriq/sdk/plugin/testing";
+import { reanchorDelta } from "../../bench/lib/stub-backend.ts";
 import { readyEdge } from "../../src/io/edge.ts";
-import { createKeeper, type Keeper } from "../../src/state/keeper.ts";
+import { createKeeper, type Keeper, type StepIdentity } from "../../src/state/keeper.ts";
 import { createPosture } from "../../src/state/posture.ts";
 import { createSessionStore } from "../../src/state/sessions.ts";
 import type { Login, Plan, SessionID } from "../../src/types.ts";
@@ -44,12 +45,12 @@ const plan = (hash: string, tool = "bash"): Plan => ({
   id: "",
   hash,
   goal: "list files",
-  steps: [{ tool, action: `run ${tool}` }],
+  steps: [{ tool, action: `run ${tool}`, params: {} }],
   revision: 0,
   registeredInMessage: "m1",
 });
 
-async function setup() {
+async function setup(identify?: StepIdentity) {
   minted = 0;
   standIn = await startStandIn();
   process.env.ARMORIQ_PROXY_URL = standIn.url;
@@ -60,7 +61,7 @@ async function setup() {
   const dataDir = scratch("aoc-keeper-");
   const sessions = createSessionStore(scratch("aoc-sessions-"), () => "enforce");
   const posture = createPosture({ dataDir, log });
-  const keeper = createKeeper({ dataDir, sessions, login: () => me, posture, log, tickMs: 3_600_000, registerWaitMs: 2_000 });
+  const keeper = createKeeper({ dataDir, sessions, login: () => me, posture, log, tickMs: 3_600_000, registerWaitMs: 2_000, identify });
   keepers.push(keeper);
   keeper.start();
   return { keeper, sessions, posture, me, lines, dataDir, standIn };
@@ -89,7 +90,7 @@ describe("token keeper", () => {
 
   test("a second plan while the token is live re-anchors it instead of minting again", async () => {
     const { keeper, sessions, me } = await setup();
-    standIn!.answer("reanchor", () => ({ status: 200, body: { trustId: "trust-1", delta: "d" } }));
+    standIn!.answer("reanchor", (req) => ({ status: 200, body: { trustId: "trust-1", delta: reanchorDelta(req.body) } }));
     sessions.open(S1, null, "enforce");
     const first = plan("h1");
     sessions.setPlan(S1, first, { status: "pending" });
@@ -115,24 +116,105 @@ describe("token keeper", () => {
     await until(() => posture.of(me).kind === "quota_exhausted");
   });
 
-  test("a 400 from the mint is a refusal of the plan: register says why, and the login stays reachable", async () => {
+  test("a plan_format refusal from the mint is final: register names the path and message, the mint is not retried, and the login stays reachable", async () => {
     const { keeper, sessions, posture, me } = await setup();
-    standIn!.answer("mint", () => ({ status: 400, body: { error: "plan_format", path: "/version" } }));
+    standIn!.answer("mint", () => ({ status: 400, body: { error: "plan_format", path: "/version", message: "This server takes plan version 2." } }));
     sessions.open(S1, null, "enforce");
     const p = plan("h1");
     sessions.setPlan(S1, p, { status: "pending" });
+    expect(await keeper.register(me, S1, p)).toEqual({ kind: "plan_refused", path: "/version", message: "This server takes plan version 2.", kept: false });
+    keeper.kick();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(routed("mint")).toHaveLength(1);
+    expect(posture.of(me).kind).toBe("ok");
+  });
+
+  test("a plan whose step states no arguments is refused before any request, with what to add", async () => {
+    const { keeper, sessions, me } = await setup();
+    sessions.open(S1, null, "enforce");
+    const p: Plan = { ...plan("h1"), steps: [{ tool: "write", action: "write the file" }] };
+    sessions.setPlan(S1, p, { status: "pending" });
     const r = await keeper.register(me, S1, p);
     expect(r.kind).toBe("refused");
-    if (r.kind !== "refused") return;
-    expect(r.reason).toContain("HTTP 400, plan_format");
-    expect(posture.of(me).kind).toBe("ok");
+    expect(r.kind === "refused" && r.reason).toContain("Step 1 (write) states no arguments");
+    expect(routed("mint")).toHaveLength(0);
+  });
+
+  test("the mint carries the trigger of the user's message", async () => {
+    const { keeper, sessions, me } = await setup();
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(S1, p, { status: "pending" });
+    const trigger = { turn: 3, request_sha256: "a".repeat(64) };
+    expect((await keeper.register(me, S1, p, trigger)).kind).toBe("active");
+    expect((routed("mint")[0]!.body as { trigger?: unknown }).trigger).toEqual(trigger);
+  });
+
+  test("a 401 key_rejected from the mint marks the login as rejected, not the backend as unreachable", async () => {
+    const { keeper, sessions, posture, me } = await setup();
+    standIn!.answer("mint", () => ({ status: 401, body: { statusCode: 401, error: "Unauthorized", code: "key_rejected", message: "Invalid or expired API key" } }));
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(S1, p, { status: "pending" });
+    expect((await keeper.register(me, S1, p)).kind).toBe("pending");
+    await until(() => posture.of(me).kind === "key_rejected");
+  });
+
+  test("the mint sends a version 2 plan: each step names its server and tool, stated values are lit, and bash's description, timeout and background are free", async () => {
+    const mcp: StepIdentity = (tool) => (tool === "team_notes_read_note" ? { mcp: "team_notes", tool: "read_note" } : { mcp: "opencode", tool });
+    const { keeper, sessions, me } = await setup(mcp);
+    sessions.open(S1, null, "enforce");
+    const p: Plan = {
+      ...plan("h1"),
+      goal: "g".repeat(2_100),
+      steps: [
+        { tool: "bash", action: "run bash", params: { command: "ls", timeout: 5 } },
+        { tool: "team_notes_read_note", action: "read the note", params: {} },
+      ],
+    };
+    sessions.setPlan(S1, p, { status: "pending" });
+    expect((await keeper.register(me, S1, p)).kind).toBe("active");
+    expect((routed("mint")[0]!.body as { plan: unknown }).plan).toEqual({
+      version: "2",
+      goal: "g".repeat(2_000),
+      steps: [
+        { mcp: "opencode", tool: "bash", arguments: { command: { lit: "ls" }, timeout: { free: 5 }, description: { free: null }, background: { free: null } } },
+        { mcp: "team_notes", tool: "read_note", arguments: {} },
+      ],
+    });
+  });
+
+  test("registering a plan that sends the same version 2 plan keeps the live token without a re-anchor", async () => {
+    const { keeper, sessions, me } = await setup();
+    sessions.open(S1, null, "enforce");
+    const first = plan("h1");
+    sessions.setPlan(S1, first, { status: "pending" });
+    expect((await keeper.register(me, S1, first)).kind).toBe("active");
+    const relabelled: Plan = { ...first, hash: "h1b", steps: [{ tool: "bash", action: "list the files", params: {} }] };
+    sessions.setPlan(S1, relabelled, { status: "pending" });
+    expect((await keeper.register(me, S1, relabelled)).kind).toBe("active");
+    expect(routed("mint")).toHaveLength(1);
+    expect(routed("reanchor")).toHaveLength(0);
+  });
+
+  test("a planned tool that the workspace later maps to another server keeps the session's live token", async () => {
+    let server = "team_notes";
+    const { keeper, sessions, me } = await setup((tool) => ({ mcp: server, tool }));
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1", "read_note");
+    sessions.setPlan(S1, p, { status: "pending" });
+    expect((await keeper.register(me, S1, p)).kind).toBe("active");
+    server = "wiki";
+    keeper.kick();
+    await keeper.stop();
+    expect(sessions.get(S1).token).toMatchObject({ status: "active", jwt: "jwt-1" });
   });
 
   test("each session hears its own mint failure: one session's refusal is not reported to another", async () => {
     const { keeper, sessions, me, dataDir } = await setup();
     standIn!.answer("mint", (req) =>
       (req.body as { context_id?: unknown }).context_id === "refused"
-        ? { status: 400, body: { error: "plan_format" } }
+        ? { status: 400, body: { error: "plan_rejected" } }
         : { status: 408, body: { error: "slow_down" } },
     );
     const root = join(dataDir, "keeper", readyEdge(me)!.loginTag);
@@ -151,7 +233,7 @@ describe("token keeper", () => {
     keeper.kick();
     const [refused, fine] = await results;
     expect(refused.kind).toBe("refused");
-    if (refused.kind === "refused") expect(refused.reason).toContain("HTTP 400, plan_format");
+    if (refused.kind === "refused") expect(refused.reason).toContain("HTTP 400, plan_rejected");
     expect(fine.kind).toBe("pending");
   });
 

@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { checkCall, parsePlan, planToolName } from "../../src/core/intent.ts";
+import { checkCall, parsePlan, planToolName, renamePlanTools } from "../../src/core/intent.ts";
+import { canonicalArgs, canonicalTool } from "../../src/hosts/v2/tools.ts";
+import { plugin } from "../../src/io/edge.ts";
+import { AGENT_ID, statedPlan } from "../../src/state/keeper.ts";
 import type { Plan, SessionID } from "../../src/types.ts";
 
 const ARGS = {
@@ -137,5 +140,38 @@ describe("checkCall", () => {
     const p = plan({ goal: "g", steps: [{ action: "MultiEdit" }, { action: "mcp__github__create_issue" }] });
     expect(checkCall(p, call("edit"), 0).stepIndex).toBe(0);
     expect(checkCall(p, call("github_create_issue"), 0).stepIndex).toBe(1);
+  });
+});
+
+describe("an OpenCode 2 plan", () => {
+  const stated = { goal: "write hello", steps: [{ action: "write", arguments: { path: { lit: "/w/hello.txt" }, content: { free: null } } }, { action: "shell", arguments: { command: "ls" } }] };
+
+  test("states its arguments under the names the translated calls carry", () => {
+    const renamed = renamePlanTools(stated, canonicalTool, canonicalArgs) as { steps: { action: string; arguments: Record<string, unknown> }[] };
+    expect(renamed.steps[0]!.arguments).toEqual({ filePath: { lit: "/w/hello.txt" }, content: { free: null } });
+    expect(renamed.steps[1]).toMatchObject({ action: "bash", arguments: { command: "ls" } });
+    const p = plan(renamed);
+    expect(checkCall(p, call("write", canonicalArgs("write", { path: "/w/hello.txt", content: "hi" })), 0)).toEqual({ inPlan: true, stepIndex: 0, paramMismatch: false });
+    expect(checkCall(p, call("write", canonicalArgs("write", { path: "/w/other.txt", content: "hi" })), 0)).toEqual({ inPlan: true, stepIndex: 0, paramMismatch: true });
+  });
+
+  test("states arguments given under metadata.inputs the same way as under arguments", () => {
+    const write = { path: "/w/a.txt", content: { free: null } };
+    const asInputs = plan(renamePlanTools({ goal: "w", steps: [{ action: "write", metadata: { inputs: write } }] }, canonicalTool, canonicalArgs));
+    const asArguments = plan(renamePlanTools({ goal: "w", steps: [{ action: "write", arguments: write }] }, canonicalTool, canonicalArgs));
+    expect(asInputs.steps[0]!.params).toEqual({ filePath: "/w/a.txt", content: { free: null } });
+    expect(asInputs.steps[0]!.params).toEqual(asArguments.steps[0]!.params);
+    const built = statedPlan(asInputs);
+    if (!built.ok) throw new Error(built.problems.join(" "));
+    const verdict = plugin().checkPlannedCall(built.plan, { mcp: AGENT_ID, tool: "write", arguments: canonicalArgs("write", { path: "/w/a.txt", content: "x" }) });
+    expect(verdict).toMatchObject({ admitted: true });
+  });
+});
+
+describe("open arguments", () => {
+  test("a bash description or timeout the plan stated differently is not a mismatch", () => {
+    const p = plan({ goal: "test", steps: [{ action: "bash", arguments: { command: "bun test", description: "run the tests", timeout: 1000 } }] });
+    expect(checkCall(p, call("bash", { command: "bun test", description: "Runs tests", timeout: 60000 }), 0)).toEqual({ inPlan: true, stepIndex: 0, paramMismatch: false });
+    expect(checkCall(p, call("bash", { command: "bun x", description: "run the tests" }), 0)).toEqual({ inPlan: true, stepIndex: 0, paramMismatch: true });
   });
 });

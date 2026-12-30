@@ -1,7 +1,8 @@
 import type { IntentToken } from "@armoriq/sdk";
-import type { SessionRecord, SessionTokenState } from "@armoriq/sdk/plugin";
+import type { SessionRecord, SessionTokenState, StatedPlan, Trigger } from "@armoriq/sdk/plugin";
 import { plugin, readyEdge, type ReadyEdge } from "../io/edge.ts";
-import type { ActiveToken, Log, Login, Plan, Pump, SessionID } from "../types.ts";
+import type { ActiveToken, Log, Login, Plan, Pump, SessionID, StepIdentity as Identity } from "../types.ts";
+import { HOST_PATH_ARGUMENTS, OPEN_ARGUMENTS } from "../core/intent.ts";
 import { createKeeperStore, type KeeperStore } from "./keeper-store.ts";
 import { refusalStatus, type LoginPosture } from "./posture.ts";
 import type { SessionStore } from "./sessions.ts";
@@ -19,12 +20,15 @@ export type Registered =
   | { kind: "active"; token: ActiveToken }
   | { kind: "too_large"; kept: boolean }
   | { kind: "refused"; reason: string; kept: boolean }
+  | { kind: "plan_refused"; path: string; message: string; kept: boolean }
   | { kind: "pending"; reason: string | null };
 export type Revoked = { ok: true; revoked: boolean } | { ok: false; reason: string };
 export const NOT_HELD = "this session holds no intent token";
 
 export interface Keeper extends Pump {
-  register(login: Login, sessionId: SessionID, plan: Plan): Promise<Registered>;
+  register(login: Login, sessionId: SessionID, plan: Plan, trigger?: Trigger): Promise<Registered>;
+  plan(plan: Omit<Plan, "id">): StatedPlan;
+  pin<P extends Omit<Plan, "id">>(plan: P): P;
   revoke(login: Login, sessionId: SessionID, reason: string): Promise<Revoked>;
   ended(sessionId: SessionID): void;
   touch(sessionId: SessionID): void;
@@ -33,19 +37,45 @@ export interface Keeper extends Pump {
 
 type Holding = Extract<SessionTokenState, { kind: "active" | "pending_reanchor" }>;
 
-export function toSdkPlan(plan: Omit<Plan, "id">): Record<string, unknown> {
-  return {
-    goal: plan.goal,
-    steps: plan.steps.map((s) => ({
-      action: s.tool,
-      tool: s.tool,
-      mcp: AGENT_ID,
-      description: s.action,
-      ...(s.params && { arguments: s.params }),
-      metadata: s.params ? { inputs: s.params } : {},
-    })),
-    metadata: { goal: plan.goal, source: "opencode-registered", plan_hash: plan.hash },
-  };
+export type StepIdentity = (tool: string) => Identity;
+
+const asOpenCodeTool: StepIdentity = (tool) => ({ mcp: AGENT_ID, tool });
+const MAX_GOAL_CODE_POINTS = 2000;
+const BINDINGS = new Set(["lit", "deferred", "free"]);
+
+const isBinding = (value: unknown): boolean =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value) && Object.keys(value as object).length === 1 && BINDINGS.has(Object.keys(value as object)[0]!);
+
+function statedArguments(tool: string, params: Readonly<Record<string, unknown>> | undefined): Record<string, unknown> | undefined {
+  const open = OPEN_ARGUMENTS.get(tool);
+  if (!params || !open) return params && { ...params };
+  const stated: Record<string, unknown> = { ...params };
+  for (const name of open) {
+    const value = stated[name];
+    if (value === undefined || !isBinding(value)) stated[name] = { free: value ?? null };
+  }
+  return stated;
+}
+
+function openPaths(plan: Omit<Plan, "id">): string[] {
+  return plan.steps.flatMap((s, i) =>
+    Object.entries(s.params ?? {})
+      .filter(([name, value]) => HOST_PATH_ARGUMENTS.has(name) && isBinding(value) && !("lit" in (value as object)))
+      .map(([name]) => `Step ${i + 1} (${s.tool}): "${name}" is a file path and must be its exact value.`),
+  );
+}
+
+export function statedPlan(plan: Omit<Plan, "id">, identify: StepIdentity = asOpenCodeTool): StatedPlan {
+  const paths = openPaths(plan);
+  const built = plugin().planFromStated(
+    Array.from(plan.goal).slice(0, MAX_GOAL_CODE_POINTS).join(""),
+    plan.steps.map((s) => {
+      const args = statedArguments(s.tool, s.params);
+      return { ...(s.signedAs ?? identify(s.tool)), ...(args ? { arguments: args } : {}) };
+    }),
+  );
+  if (!paths.length) return built;
+  return { ok: false, problems: [...(built.ok ? [] : built.problems), ...paths] };
 }
 
 export function tokenOf(token: IntentToken, loginTag: string): ActiveToken {
@@ -60,8 +90,8 @@ export function tokenOf(token: IntentToken, loginTag: string): ActiveToken {
 
 const holding = (state: SessionTokenState | undefined): state is Holding => state?.kind === "active" || state?.kind === "pending_reanchor";
 
-const planHashIn = (state: SessionTokenState | undefined): unknown =>
-  state && "plan" in state ? (state.plan as { metadata?: { plan_hash?: unknown } }).metadata?.plan_hash : undefined;
+const planHashIn = (state: SessionTokenState | undefined): string | undefined =>
+  state && "plan" in state ? plugin().planHashOf(state.plan) : undefined;
 
 export function createKeeper(deps: {
   dataDir: string;
@@ -73,11 +103,17 @@ export function createKeeper(deps: {
   clock?: () => number;
   tickMs?: number;
   registerWaitMs?: number;
+  identify?: StepIdentity;
 }): Keeper {
   const { sessions, log } = deps;
   const clock = deps.clock ?? Date.now;
   const stores = new Map<string, KeeperStore>();
   const mintedBy = new Map<SessionID, Login>();
+  const stated = (plan: Omit<Plan, "id">) => statedPlan(plan, deps.identify);
+  const sdkHashOf = (plan: Omit<Plan, "id">) => {
+    const built = stated(plan);
+    return built.ok ? plugin().planHashOf(built.plan) : undefined;
+  };
   const activity = new Map<SessionID, number>();
   const flushed = new Map<SessionID, number>();
   const inflight = new Set<Promise<unknown>>();
@@ -112,8 +148,10 @@ export function createKeeper(deps: {
   const refusalOf = (error: unknown, login: Login): string | null => {
     const status = refusalStatus(error);
     if (status === null) return null;
-    const code = (error as { code?: unknown }).code;
-    const text = `${error instanceof Error ? error.message : String(error)} (HTTP ${status}${typeof code === "string" ? `, ${code}` : ""})`;
+    const { error: refusal, code: legacy, path } = error as { error?: unknown; code?: unknown; path?: unknown };
+    const code = typeof refusal === "string" ? refusal : legacy;
+    const at = typeof path === "string" && path ? ` at ${path}` : "";
+    const text = `${error instanceof Error ? error.message : String(error)} (HTTP ${status}${typeof code === "string" ? `, ${code}${at}` : ""})`;
     return text.split(login.apiKey).join("[redacted]").slice(0, 300);
   };
 
@@ -138,7 +176,7 @@ export function createKeeper(deps: {
       revokeRestored(edge, sessionId);
     }
     const state = record?.state;
-    const ours = planHashIn(state) === plan.hash;
+    const ours = planHashIn(state) === sdkHashOf(plan);
     if (ours && state?.kind === "active") {
       mintedBy.set(sessionId, login);
       sessions.mirror(sessionId, state.token.planId, tokenOf(state.token, edge.loginTag));
@@ -243,7 +281,7 @@ export function createKeeper(deps: {
     let held: Holding | null = null;
     const marked = await change(store, sessionId, (r) => {
       if (holding(r.state)) held = r.state;
-      else if (r.state.kind !== "pending" && r.state.kind !== "too_large") return null;
+      else if (r.state.kind !== "pending" && r.state.kind !== "too_large" && r.state.kind !== "plan_refused") return null;
       return { ...r, state: { kind: "revoked", at: clock() } };
     });
     if (!marked) return { ok: false, reason: NOT_HELD };
@@ -271,38 +309,49 @@ export function createKeeper(deps: {
 
     kick: () => void kick(),
 
-    async register(login, sessionId, plan) {
+    plan: stated,
+
+    pin: (plan) => ({ ...plan, steps: plan.steps.map((s) => (s.signedAs ? s : { ...s, signedAs: (deps.identify ?? asOpenCodeTool)(s.tool) })) }),
+
+    async register(login, sessionId, plan, trigger) {
       const edge = readyEdge(login);
       if (!edge) return { kind: "pending", reason: "ArmorIQ is not signed in" };
       const store = storeOf(edge);
-      const sdkPlan = toSdkPlan(plan);
+      const built = stated(plan);
+      if (!built.ok) return { kind: "refused", reason: built.problems.join(" "), kept: false };
+      const sdkPlan = built.plan;
+      const mint = trigger ? { mint: { trigger } } : {};
       const planHash = plugin().planHashOf(sdkPlan);
       const now = clock();
       failures.delete(sessionId);
       let prior: Holding | null = null;
       const wrote = await change(store, sessionId, (r) => {
-        prior = holding(r.state) && now < r.state.token.expiresAt * 1000 ? r.state : null;
-        return prior
-          ? { ...r, lastActivityAt: now, state: plugin().toPendingReanchor(prior, sdkPlan) }
-          : { ...r, lastActivityAt: now, holdMemo: undefined, state: { kind: "pending", plan: sdkPlan, planHash, attempts: 0, nextAttemptAt: 0 } };
+        const live = holding(r.state) && now < r.state.token.expiresAt * 1000 ? r.state : null;
+        prior = null;
+        if (live?.kind === "active" && planHashIn(live) === planHash) return { ...r, lastActivityAt: now };
+        prior = live;
+        return live
+          ? { ...r, lastActivityAt: now, state: { ...plugin().toPendingReanchor(live, sdkPlan), ...mint } }
+          : { ...r, lastActivityAt: now, holdMemo: undefined, state: { kind: "pending", plan: sdkPlan, ...mint, planHash, attempts: 0, nextAttemptAt: 0 } };
       });
       if (!wrote) return { kind: "pending", reason: "the session record is busy" };
       const keep = async (): Promise<boolean> => {
         const back = prior as Holding | null;
         if (!back || clock() >= back.token.expiresAt * 1000) return false;
-        return change(store, sessionId, (r) => (planHashIn(r.state) === plan.hash ? { ...r, state: { ...back, claim: undefined } } : null));
+        return change(store, sessionId, (r) => (planHashIn(r.state) === planHash ? { ...r, state: { ...back, claim: undefined } } : null));
       };
       void kick();
       const deadline = Date.now() + (deps.registerWaitMs ?? REGISTER_WAIT_MS);
       for (;;) {
         const record = await store.read(sessionId);
         const state = record?.state;
-        const current = planHashIn(state) === plan.hash;
+        const current = planHashIn(state) === planHash;
         if (current && state?.kind === "active") {
           adopt(login, edge, sessionId, record);
           return { kind: "active", token: tokenOf(state.token, edge.loginTag) };
         }
         if (current && state?.kind === "too_large") return { kind: "too_large", kept: await keep() };
+        if (current && state?.kind === "plan_refused") return { kind: "plan_refused", path: state.path, message: state.message, kept: await keep() };
         if (current && (state?.kind === "pending" || state?.kind === "pending_reanchor") && (state.attempts > 0 || record?.billing === "degraded")) {
           await Promise.race([ticking.get(sessionId), new Promise((r) => setTimeout(r, Math.max(0, deadline - Date.now())))]);
           const failed = failures.get(sessionId);

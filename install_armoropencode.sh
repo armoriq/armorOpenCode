@@ -45,7 +45,7 @@ set -euo pipefail
 
 PACKAGE="@armoriq/armoropencode"
 PRODUCT="armoropencode"
-SDK_SPEC="@armoriq/sdk@^1.1.1"
+SDK_SPEC="@armoriq/sdk-dev@^1.3.0"
 MIN_OPENCODE_MINOR=18
 DEFAULT_BACKEND="https://api.armoriq.ai"
 

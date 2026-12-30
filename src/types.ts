@@ -56,10 +56,13 @@ export type Decision =
       requestId?: string;
     };
 
+export type StepIdentity = { mcp: string; tool: string };
+
 export type PlanStep = {
   action: string;
   tool: string;
   params?: Readonly<Record<string, unknown>>;
+  signedAs?: StepIdentity;
 };
 
 export type Plan = {
@@ -90,6 +93,7 @@ export type Session = {
   stepCursor: number;
   revisionsThisMessage: number;
   currentMessageId: string | null;
+  turns?: number;
 };
 
 export type PolicyEffect = "permit" | "forbid" | "require_approval";

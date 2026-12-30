@@ -98,7 +98,7 @@ describe("V2 intent module", () => {
   });
 
   test("a plan written with V2 tool names mints a token and checks against translated calls", async () => {
-    const reply = await oc.run("register_intent_plan", { goal: "run a command", steps: [{ action: "shell", description: "echo" }] }, PARENT, "call_00_plan");
+    const reply = await oc.run("register_intent_plan", { goal: "run a command", steps: [{ action: "shell", description: "echo", arguments: {} }] }, PARENT, "call_00_plan");
     expect(reply).toStartWith("Intent registered: 1 steps.");
     expect(stub.requests.at(-1)!.body.plan.steps.map((s: { tool: string }) => s.tool)).toEqual(["bash"]);
     expect(callDecision(PARENT, "bash")).toEqual({ kind: "allow", stepIndex: 0, paramMismatch: false });
@@ -109,9 +109,19 @@ describe("V2 intent module", () => {
     await oc.prompt(CHILD, CHILD_PROMPT, "You are a subagent spawned by another session.");
     expect(rt.sessions.get(sid(CHILD)).parentId).toBe(sid(PARENT));
     expect(callDecision(CHILD, "bash")).toMatchObject({ kind: "allow" });
-    const reply = await oc.run("register_intent_plan", { goal: "own plan", steps: [{ action: "write" }] }, CHILD, "call_00_child");
+    const reply = await oc.run("register_intent_plan", { goal: "own plan", steps: [{ action: "write", arguments: {} }] }, CHILD, "call_00_child");
     expect(reply).toStartWith("This is a subagent session.");
     expect(oc.lookups.filter((s) => s === CHILD)).toEqual([CHILD]);
+  });
+
+  test("a file path left open is rejected naming the OpenCode 2 argument and its V1 name", async () => {
+    const before = stub.requests.length;
+    const open = (name: string) => ({ goal: "write it", steps: [{ action: "write", arguments: { [name]: { free: null }, content: { free: null } } }], reason: "write a file" });
+    const rejected = 'Plan rejected: Step 1 (write): "path" (filePath) is a file path and must be its exact value.';
+    expect(await oc.run("register_intent_plan", open("path"), PARENT, "call_00_open")).toBe(rejected);
+    expect(await oc.run("register_intent_plan", open("filePath"), PARENT, "call_01_open")).toBe(rejected);
+    expect(stub.requests.length).toBe(before);
+    expect(callDecision(PARENT, "bash")).toMatchObject({ kind: "allow" });
   });
 
   test("policy_read translates a V2 tool name", async () => {
@@ -149,7 +159,7 @@ describe("V2 intent module when the session lookup fails", () => {
     expect(rt.sessions.get(sid(LATE_CHILD)).parentId).toBeNull();
     expect(callDecision(LATE_CHILD, "bash")).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
     const minted = stub.requests.length;
-    const reply = await late.run("register_intent_plan", { goal: "own plan", steps: [{ action: "shell" }] }, LATE_CHILD, "call_late");
+    const reply = await late.run("register_intent_plan", { goal: "own plan", steps: [{ action: "shell", arguments: {} }] }, LATE_CHILD, "call_late");
     expect(reply).toStartWith("This is a subagent session.");
     expect(stub.requests.length).toBe(minted);
     expect(callDecision(LATE_CHILD, "bash")).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
@@ -159,7 +169,7 @@ describe("V2 intent module when the session lookup fails", () => {
     Object.assign(rt, { before() {}, after() {} });
     const host = hostFor(rt, rt.log);
     await host.toolBefore({ sessionId: sid(LATE_CHILD), callId: "call_refused", tool: "register_intent_plan", args: {} });
-    const reply = await late.run("register_intent_plan", { goal: "again", steps: [{ action: "shell" }] }, LATE_CHILD, "call_refused");
+    const reply = await late.run("register_intent_plan", { goal: "again", steps: [{ action: "shell", arguments: {} }] }, LATE_CHILD, "call_refused");
     host.toolAfter({ callId: "call_refused", tool: "register_intent_plan" }, reply);
     expect(reply).toStartWith("This is a subagent session.");
     expect([...rt.shadowedTools]).toEqual([]);
@@ -168,7 +178,7 @@ describe("V2 intent module when the session lookup fails", () => {
   test("a plan tool refuses while the lookup fails", async () => {
     late = fakeContext({ [PARENT]: {} }, new Map([["ses_flaky", 2]]));
     await registerIntent(late.ctx, hostFor(rt, rt.log));
-    const reply = await late.run("register_intent_plan", { goal: "g", steps: [{ action: "shell" }] }, "ses_flaky", "call_flaky");
+    const reply = await late.run("register_intent_plan", { goal: "g", steps: [{ action: "shell", arguments: {} }] }, "ses_flaky", "call_flaky");
     expect(reply).toBe("Plan not changed: ArmorIQ could not confirm whether this is a subagent session. Try again.");
   });
 

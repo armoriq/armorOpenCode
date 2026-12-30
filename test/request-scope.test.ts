@@ -4,6 +4,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { startStandIn, type StandIn } from "@armoriq/sdk/plugin/testing";
+import { reanchorDelta } from "../bench/lib/stub-backend.ts";
 import { waitFor } from "./pumps/stub-backend.ts";
 import { agentWith, entry } from "./support/v2-docs.ts";
 
@@ -62,7 +63,7 @@ function answerEveryCall(s: StandIn): void {
     },
   }));
   s.answer("check", ok({ allowed: false, enforcementAction: "hold", reason: "hold:write#0", approval: { delegationId: "req-1" } }));
-  s.answer("reanchor", ok({ trustId: "trust-1", delta: "d" }));
+  s.answer("reanchor", (req) => ok({ trustId: "trust-1", delta: reanchorDelta(req.body) })());
   s.answer("revoke", ok({ trustId: "trust-2", delta: "d" }));
   s.answer("audit", (req) => ok({ written: (req.body as { rows: unknown[] }).rows.length, failures: [] })());
   s.answer("telemetryLease", ok({ captureMode: "metadata", revision: 1, expiresAt: new Date(Date.now() + 3_600_000).toISOString() }));

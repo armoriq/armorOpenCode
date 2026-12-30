@@ -81,6 +81,7 @@ describe("session store", () => {
     expect(s.stepCursor).toBe(1);
     expect(s.revisionsThisMessage).toBe(1);
     expect(s.currentMessageId).toBe("m9");
+    expect(s.turns).toBe(1);
     const t = s.token;
     expect(t?.status).toBe("active");
     if (t?.status === "active") {

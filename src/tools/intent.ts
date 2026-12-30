@@ -18,9 +18,11 @@ export const INTENT_DIRECTIVE = [
   "{",
   '  "goal": "<one-line summary of the task>",',
   '  "steps": [',
-  '    { "action": "<tool name, e.g. bash, write, edit, task>", "description": "<why this step is needed>", "arguments": { /* expected tool parameters, optional */ } }',
+  '    { "action": "<tool name, e.g. bash, write, edit, task>", "description": "<why this step is needed>", "arguments": { "<parameter>": <value> } }',
   "  ]",
   "}",
+  "",
+  'Give every parameter the call will pass under "arguments". A plain value must match the call exactly when the call is held for approval. For text you will write when you make the call, give {"free": null}; for a value an earlier step returns, give {"deferred": "step 1"}. File paths (filePath) must be their exact value. Use {} only for a tool that takes no parameters. The plugin plans bash and task descriptions, and the bash timeout and background options, for you.',
   "",
   "Use the exact OpenCode tool names. MCP tools are named <server>_<tool>. read, grep, glob, list, webfetch, websearch, todoread and todowrite do not need to be in the plan.",
   "Side-effecting tool calls without a registered plan are blocked, and so is any tool that is not in the plan.",
@@ -56,6 +58,9 @@ export async function registerPlan(rt: Runtime, ctx: PlanContext, raw: unknown, 
   if (!parsed.ok) return `Plan rejected: ${parsed.error}`;
   const forbidden = forbiddenStep(rt, id, parsed.plan);
   if (forbidden) return forbidden;
+  const draft = rt.keeper.pin(parsed.plan);
+  const stated = rt.keeper.plan(draft);
+  if (!stated.ok) return `Plan rejected: ${stated.problems.join(" ")}`;
 
   const login = rt.login();
   if (!login) {
@@ -64,7 +69,7 @@ export async function registerPlan(rt: Runtime, ctx: PlanContext, raw: unknown, 
   }
   st.registering.add(id);
   try {
-    return await mintPlan(rt, login, session, parsed.plan, revising);
+    return await mintPlan(rt, login, session, draft, revising);
   } finally {
     st.registering.delete(id);
   }
@@ -98,16 +103,28 @@ async function mintPlan(rt: Runtime, login: Login, session: Session, draft: Omit
   const pending: Plan = { ...draft, id: revising?.id ?? "" };
   const previous = { token: session.token, cursor: session.stepCursor };
   rt.sessions.setPlan(session.id, pending, { status: "pending" });
-  const registered = await rt.keeper.register(login, session.id, pending);
-  if (revising && (registered.kind === "too_large" || registered.kind === "refused") && registered.kept) {
+  const registered = await rt.keeper.register(login, session.id, pending, rt.triggerFor(session.id));
+  if (revising && (registered.kind === "too_large" || registered.kind === "refused" || registered.kind === "plan_refused") && registered.kept) {
     rt.sessions.setPlan(session.id, revising, previous.token);
     if (previous.cursor > 0) rt.sessions.advance(session.id, previous.cursor - 1);
+    if (registered.kind === "plan_refused") {
+      const at = registered.path ? ` at ${registered.path}` : "";
+      return `Plan revision not accepted: ArmorIQ refused the revised plan${at}: ${registered.message}. The previous plan is still in effect. Continue within it, or correct that part of the revision and call register_intent_plan again.`;
+    }
     const why = registered.kind === "refused" ? `(${registered.reason})` : "as too large";
     return `Plan revision not accepted: ArmorIQ refused the revised plan ${why}. The previous plan is still in effect. Continue within it, or correct the revision and call register_intent_plan again.`;
   }
   if (registered.kind === "too_large") {
     rt.sessions.clearPlan(session.id);
     return "Plan not registered: ArmorIQ refused the plan as too large. Register a shorter plan with fewer steps.";
+  }
+  if (registered.kind === "plan_refused") {
+    await rt.keeper.revoke(login, session.id, "ArmorIQ refused the plan");
+    rt.sessions.clearPlan(session.id);
+    if (!registered.path || registered.path === "/version") {
+      return `Plan not registered: ArmorIQ does not accept plans in the format this version of ArmorOpenCode sends (${registered.message}). Do not register the plan again: no change to it can be accepted. Tell the user that ArmorOpenCode needs an update. Side-effecting calls stay blocked until then.`;
+    }
+    return `Plan not registered: ArmorIQ refused the plan at ${registered.path}: ${registered.message}. Correct that part of the plan and call register_intent_plan again.`;
   }
   if (registered.kind === "refused") {
     await rt.keeper.revoke(login, session.id, "ArmorIQ refused the plan");

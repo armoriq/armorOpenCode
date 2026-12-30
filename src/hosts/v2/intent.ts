@@ -3,9 +3,14 @@ import type { ArmorHost, OwnToolCall } from "../../host.ts";
 import { MAX_REVISIONS_PER_MESSAGE, SUBAGENT_CANNOT_REGISTER, SUBAGENT_CANNOT_REVOKE } from "../../tools/intent.ts";
 import type { SessionID } from "../../types.ts";
 import type { IntentContext, OwnToolContext, OwnToolInfo } from "./plugin-api.ts";
-import { canonicalTool } from "./tools.ts";
+import { canonicalArgs, canonicalTool, quotedHostArg } from "./tools.ts";
 
 const sid = (id: string) => id as SessionID;
+const OPEN_PATH = /(Step \d+ \(([^)]+)\): )"([^"]+)"( is a file path)/g;
+
+function hostPathProblem(_: string, head: string, tool: string, name: string, tail: string): string {
+  return `${head}${quotedHostArg(tool, name)}${tail}`;
+}
 
 
 export const V2_INTENT_DIRECTIVE = [
@@ -15,9 +20,11 @@ export const V2_INTENT_DIRECTIVE = [
   "{",
   '  "goal": "<one-line summary of the task>",',
   '  "steps": [',
-  '    { "action": "<tool name, e.g. shell, write, edit, subagent>", "description": "<why this step is needed>", "arguments": { /* expected tool parameters, optional */ } }',
+  '    { "action": "<tool name, e.g. shell, write, edit, subagent>", "description": "<why this step is needed>", "arguments": { "<parameter>": <value> } }',
   "  ]",
   "}",
+  "",
+  'Give every parameter the call will pass under "arguments", with the names the tool takes. A plain value must match the call exactly when the call is held for approval. For text you will write when you make the call, give {"free": null}; for a value an earlier step returns, give {"deferred": "step 1"}. File paths (path) must be their exact value. Use {} only for a tool that takes no parameters. The plugin plans shell and subagent descriptions, and the shell timeout and background options, for you.',
   "",
   "Use the exact OpenCode tool names. MCP tools are named <server>_<tool>; code run through execute is a step named execute, and every tool it calls must also be a step.",
   "read, grep, glob, webfetch and websearch do not need to be in the plan.",
@@ -83,7 +90,7 @@ function planTools(host: ArmorHost, parentOf: (sessionID: string) => Promise<str
     return subagentReply;
   };
   const args = (input: unknown) => (isRecord(input) ? input : {});
-  const reply = (content: string) => ({ content });
+  const reply = (content: string) => ({ content: content.replace(OPEN_PATH, hostPathProblem) });
   return [
     {
       name: "register_intent_plan",
@@ -105,7 +112,7 @@ function planTools(host: ArmorHost, parentOf: (sessionID: string) => Promise<str
       options: { codemode: false },
       execute: async (input, c) => {
         const { reason, ...plan } = args(input);
-        return reply(await asRoot(c, SUBAGENT_CANNOT_REGISTER, (call) => own.registerIntentPlan(call, { plan: renamePlanTools(plan, canonicalTool) }, str(reason) ?? "")));
+        return reply(await asRoot(c, SUBAGENT_CANNOT_REGISTER, (call) => own.registerIntentPlan(call, { plan: renamePlanTools(plan, canonicalTool, canonicalArgs) }, str(reason) ?? "")));
       },
     },
     {
@@ -122,7 +129,7 @@ function planTools(host: ArmorHost, parentOf: (sessionID: string) => Promise<str
       options: { codemode: false },
       execute: async (input, c) => {
         const { updatedPlan, reason } = args(input);
-        return reply(await asRoot(c, SUBAGENT_CANNOT_REGISTER, (call) => own.reanchor(call, renamePlanTools(updatedPlan, canonicalTool), str(reason) ?? "")));
+        return reply(await asRoot(c, SUBAGENT_CANNOT_REGISTER, (call) => own.reanchor(call, renamePlanTools(updatedPlan, canonicalTool, canonicalArgs), str(reason) ?? "")));
       },
     },
     {

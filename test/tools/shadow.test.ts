@@ -41,10 +41,10 @@ describe("own-tool shadow detection", () => {
     const tools = intentTools(rt);
     noteToolBefore(rt, "register_intent_plan", "stopped");
     noteToolBefore(rt, "register_intent_plan", "c2");
-    await tools.register_intent_plan!.execute({ goal: "g", steps: [{ action: "bash" }] } as any, ctx("s", "c2"));
+    await tools.register_intent_plan!.execute({ goal: "g", steps: [{ action: "bash", arguments: {} }] } as any, ctx("s", "c2"));
     noteToolAfter(rt, "register_intent_plan", "c2");
     noteToolBefore(rt, "register_intent_plan", "c3");
-    await tools.register_intent_plan!.execute({ goal: "g", steps: [{ action: "bash" }] } as any, ctx("s", "c3"));
+    await tools.register_intent_plan!.execute({ goal: "g", steps: [{ action: "bash", arguments: {} }] } as any, ctx("s", "c3"));
     noteToolAfter(rt, "register_intent_plan", "c3");
     expect(rt.shadowedTools.size).toBe(0);
     expect(rt.warnings).toEqual([]);
@@ -53,7 +53,7 @@ describe("own-tool shadow detection", () => {
   test("monitor mode records the plan locally without any backend call", async () => {
     const rt = await fakeRuntime(null);
     const tools = intentTools(rt);
-    const out = await tools.register_intent_plan!.execute({ goal: "g", steps: [{ action: "bash" }] } as any, ctx("m"));
+    const out = await tools.register_intent_plan!.execute({ goal: "g", steps: [{ action: "bash", arguments: {} }] } as any, ctx("m"));
     expect(out).toContain("not logged in");
     expect(rt.sessions.get("m" as any).plan?.steps[0]?.tool).toBe("bash");
   });
