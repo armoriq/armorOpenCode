@@ -4,6 +4,7 @@ import { acquireHost } from "../../host.ts";
 import { withReach, toastMessages } from "../../reach/index.ts";
 import { findOpenCode2Gap, OPENCODE2_UNGUARDED } from "../../io/opencode2.ts";
 import { startUpdate } from "../../io/update-apply.ts";
+import { DEFAULT_TIMING } from "../../pumps/audit.ts";
 import { DATA_DIR } from "../../runtime.ts";
 import type { Log, SessionID } from "../../types.ts";
 import { toHostEvent } from "./events.ts";
@@ -19,6 +20,29 @@ function createLog(client: Parameters<Plugin>[0]["client"]): Log {
     info: (m, e) => send("info", m, e),
     warn: (m, e) => send("warn", m, e),
     error: (m, e) => send("error", m, e),
+  };
+}
+
+const SHUTDOWN_SIGNALS = ["SIGINT", "SIGTERM"] as const;
+const SHUTDOWN_CAP_MS = DEFAULT_TIMING.stopBudgetMs + 1_000;
+const disposers = new Set<() => Promise<void>>();
+
+function onShutdownSignal(signal: NodeJS.Signals): void {
+  for (const s of SHUTDOWN_SIGNALS) process.off(s, onShutdownSignal);
+  let cap: ReturnType<typeof setTimeout> | undefined;
+  const capped = new Promise<void>((resolve) => (cap = setTimeout(resolve, SHUTDOWN_CAP_MS)));
+  void Promise.race([Promise.allSettled([...disposers].map((dispose) => dispose())), capped]).then(() => {
+    clearTimeout(cap);
+    process.kill(process.pid, signal);
+  });
+}
+
+function disposeOnSignal(dispose: () => Promise<void>): () => void {
+  if (disposers.size === 0) for (const s of SHUTDOWN_SIGNALS) process.on(s, onShutdownSignal);
+  disposers.add(dispose);
+  return () => {
+    disposers.delete(dispose);
+    if (disposers.size === 0) for (const s of SHUTDOWN_SIGNALS) process.off(s, onShutdownSignal);
   };
 }
 
@@ -52,6 +76,17 @@ export const ArmorOpenCode: Plugin = async (input, options) => {
   const opencode2Gap = findOpenCode2Gap();
   if (opencode2Gap) log.warn(OPENCODE2_UNGUARDED, { ...opencode2Gap });
   let toastShown = false;
+  let released: Promise<void> | undefined;
+  const dispose = () =>
+    (released ??= (async () => {
+      disposed = true;
+      stopSignals();
+      stopNotices();
+      for (const timer of toastTimers) clearTimeout(timer);
+      toastTimers.clear();
+      await host.release();
+    })());
+  const stopSignals = disposeOnSignal(dispose);
 
   const hooks: Hooks = {
     tool: intentTools(host),
@@ -107,13 +142,7 @@ export const ArmorOpenCode: Plugin = async (input, options) => {
       }
     },
 
-    dispose: async () => {
-      disposed = true;
-      stopNotices();
-      for (const timer of toastTimers) clearTimeout(timer);
-      toastTimers.clear();
-      await host.release();
-    },
+    dispose,
   };
   return hooks;
 };

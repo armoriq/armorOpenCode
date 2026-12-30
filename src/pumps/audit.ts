@@ -1,112 +1,125 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { MAX_BATCH_ROWS, postAuditBatch, type CallResult } from "../io/backend-audit.ts";
-import { createOutbox, type SendResult } from "../io/outbox.ts";
-import type { AuditRow, BatchAck, Log, Login, Pump } from "../types.ts";
+import { fitAuditRow } from "../core/audit.ts";
+import { migrateOutbox } from "../io/audit-migrate.ts";
+import { plugin, readyEdge, type ReadyEdge } from "../io/edge.ts";
+import type { AuditRow, Log, Login, Pump } from "../types.ts";
 
 export type AuditPump = Pump & {
   enqueue(row: AuditRow): void;
-  // Drops the backoff and sends now, for when the backend is known to be back.
   retryNow(): void;
 };
 
-export type PumpTiming = { intervalMs: number; minBackoffMs: number; maxBackoffMs: number; stopBudgetMs: number };
-export const DEFAULT_TIMING: PumpTiming = { intervalMs: 5_000, minBackoffMs: 5_000, maxBackoffMs: 600_000, stopBudgetMs: 2_000 };
+export type PumpTiming = { intervalMs: number; minBackoffMs: number; maxBackoffMs: number; stopBudgetMs: number; maxRounds: number };
+export const DEFAULT_TIMING: PumpTiming = { intervalMs: 5_000, minBackoffMs: 5_000, maxBackoffMs: 600_000, stopBudgetMs: 2_000, maxRounds: 10 };
+export const BATCH_ROWS = 100;
 
-type Failure = Extract<CallResult<BatchAck>, { ok: false }>;
+type Queue = ReturnType<ReturnType<typeof plugin>["auditQueue"]>;
+type Lane = { login: Login; edge: ReadyEdge; queue: Queue; blockedUntil: number; failures: number; migrated: Promise<void> | null };
 
-type DrainState = Awaited<ReturnType<ReturnType<typeof createOutbox>["drain"]>>;
-
-// The backend rejects a row that fails CreateAuditLogDto with this prefix; resending cannot help.
-const isPermanent = (error: string) => error.startsWith("invalid row:");
-const tooLarge = (f: Failure) => !f.retryable && !f.relogin && !f.unauthorized;
-
-// Every 5 s and on kick(): outbox -> /iap/audit/batch, up to 200 rows. Rows the backend marks "invalid row:" are dead-lettered;
-// other rejected rows are retried up to 10 times first.
 export function createAuditPump(deps: {
   dataDir: string;
   login: () => Login | null;
+  savedLogins?: () => Login[];
   log: Log;
-  relogin?: (reason: string) => void;
-  report?: (result: CallResult<BatchAck>) => void;
+  report?: (login: Login, outcome: unknown) => void;
   timing?: Partial<PumpTiming>;
-  post?: typeof postAuditBatch;
 }): AuditPump {
   const { login, log } = deps;
   const timing = { ...DEFAULT_TIMING, ...deps.timing };
-  const post = deps.post ?? postAuditBatch;
-  const outbox = createOutbox<AuditRow>(deps.dataDir, "audit", log);
+  const lanes = new Map<string, Lane>();
+  const rejected = new Set<string>();
   let interval: ReturnType<typeof setInterval> | undefined;
   let running: Promise<void> | null = null;
   let again = false;
   let stopped = false;
-  let failures = 0;
-  let blockedUntil = 0;
-  let reloginKey: string | null = null;
-  let batchSize = MAX_BATCH_ROWS;
+  let pending: { lane: Lane; row: AuditRow }[] = [];
+  let flushing: ReturnType<typeof setImmediate> | undefined;
 
-  function backoff(retryAfterMs: number | undefined): void {
-    failures += 1;
-    const ceiling = Math.min(timing.maxBackoffMs, timing.minBackoffMs * 2 ** (failures - 1));
-    const jittered = ceiling / 2 + Math.random() * (ceiling / 2);
-    blockedUntil = Date.now() + Math.max(jittered, Math.min(retryAfterMs ?? 0, timing.maxBackoffMs));
-  }
-
-  function sendable(): Login | null {
-    if (Date.now() < blockedUntil) return null;
-    const current = login();
-    if (!current || reloginKey === current.apiKey) return null;
-    reloginKey = null;
-    return current;
-  }
-
-  async function sendOnce(current: Login): Promise<{ state: DrainState; failure?: Failure; size: number }> {
-    let failure: Failure | undefined;
-    let size = 0;
-    const state = await outbox.drain(async (batch): Promise<SendResult<AuditRow>> => {
-      size = batch.length;
-      const result = await post(current, batch);
-      deps.report?.(result);
-      if (result.ok) {
-        batchSize = Math.min(MAX_BATCH_ROWS, batchSize * 2);
-        return { ok: true, rejected: result.value.failures.map(({ index, error }) => ({ item: batch[index]!, error, permanent: isPermanent(error) })) };
+  function flush(): void {
+    clearImmediate(flushing);
+    flushing = undefined;
+    const rows = pending;
+    pending = [];
+    for (const { lane, row } of rows) {
+      try {
+        lane.queue.append(fitAuditRow(row));
+      } catch (error) {
+        log.error("an audit row could not be written", { error: String(error), tool: row.tool });
       }
-      failure = result;
-      // A lone row still too large counts an attempt and moves behind the rest of the queue.
-      if (tooLarge(result) && batch.length === 1) return { ok: true, rejected: [{ item: batch[0]!, error: result.reason }] };
-      return { ok: false };
-    }, batchSize);
-    return { state, failure, size };
+    }
   }
 
-  // True when the next batch should go out right away.
-  function onFailure(current: Login, f: Failure, size: number): boolean {
-    if (f.relogin) {
-      reloginKey = current.apiKey;
-      deps.relogin?.(f.reason);
-      return false;
+  function open(owner: Login, edge: ReadyEdge): Lane {
+    let lane = lanes.get(edge.loginTag);
+    if (!lane) {
+      lane = { login: owner, edge, queue: plugin().auditQueue(edge, deps.dataDir, { batchRows: BATCH_ROWS }), blockedUntil: 0, failures: 0, migrated: null };
+      lanes.set(edge.loginTag, lane);
     }
-    if (tooLarge(f) && size > 1) {
-      batchSize = Math.ceil(size / 2);
-      return true;
+    return lane;
+  }
+
+  function laneFor(current: Login): Lane | null {
+    const edge = readyEdge(current);
+    if (!edge || rejected.has(edge.loginTag)) return null;
+    const lane = open(current, edge);
+    lane.migrated ??= migrateOutbox(deps.dataDir, current, (row) => lane!.queue.append(row), log).then(
+      () => undefined,
+      (error) => log.warn("the SDK 0.8 audit outbox could not be moved; it is tried again on the next start", { error: String(error) }),
+    );
+    return lane;
+  }
+
+  function backoff(lane: Lane, retryAfterMs?: number): void {
+    lane.failures += 1;
+    const ceiling = Math.min(timing.maxBackoffMs, timing.minBackoffMs * 2 ** (lane.failures - 1));
+    const jittered = ceiling / 2 + Math.random() * (ceiling / 2);
+    lane.blockedUntil = Date.now() + Math.max(jittered, Math.min(retryAfterMs ?? 0, timing.maxBackoffMs));
+  }
+
+  async function drainLane(lane: Lane, last = false): Promise<void> {
+    if (Date.now() < lane.blockedUntil) return;
+    await lane.migrated;
+    flush();
+    for (let round = 0; round < timing.maxRounds && (last || !stopped); round++) {
+      let result: Awaited<ReturnType<Queue["drainOnce"]>>;
+      try {
+        result = await lane.queue.drainOnce();
+      } catch (error) {
+        deps.report?.(lane.login, error);
+        if (error instanceof Error && error.name === "KeyRejectedError") {
+          rejected.add(lane.edge.loginTag);
+          lanes.delete(lane.edge.loginTag);
+          log.warn("ArmorIQ rejected the key these audit rows were written under; they stay on disk unsent", { loginTag: lane.edge.loginTag });
+          return;
+        }
+        backoff(lane);
+        log.warn("audit send failed, backing off", { error: String(error), untilMs: lane.blockedUntil - Date.now() });
+        return;
+      }
+      if (result.status === "held") {
+        backoff(lane, result.retryAfterMs);
+        log.warn("audit send held by ArmorIQ, backing off", { untilMs: lane.blockedUntil - Date.now() });
+        return;
+      }
+      if (result.status !== "sent") return;
+      lane.failures = 0;
+      deps.report?.(lane.login, { status: 200 });
+      if (result.written === 0) return;
     }
-    backoff(f.retryAfterMs);
-    log.warn("audit send failed, backing off", { reason: f.reason, untilMs: blockedUntil - Date.now() });
-    return false;
   }
 
   async function cycle(): Promise<void> {
-    while (!stopped) {
+    do {
       again = false;
-      const current = sendable();
-      if (!current) return;
-      const { state, failure, size } = await sendOnce(current);
-      if (failure) {
-        if (onFailure(current, failure, size)) continue;
-        return;
+      const current = login();
+      if (current) laneFor(current);
+      for (const lane of lanes.values()) {
+        if (stopped) return;
+        await drainLane(lane);
       }
-      failures = 0;
-      if (state !== "more" && !again) return;
-    }
+    } while (again && !stopped);
   }
 
   function kick(): void {
@@ -123,23 +136,43 @@ export function createAuditPump(deps: {
   }
 
   return {
-    enqueue: (row) => outbox.enqueue(row),
+    enqueue(row) {
+      const current = login();
+      const lane = current ? laneFor(current) : null;
+      if (!lane) return;
+      pending.push({ lane, row });
+      if (row.status === "success" && !row.would_be_reason) flushing ??= setImmediate(flush);
+      else flush();
+    },
     start() {
       if (interval || stopped) return;
+      for (const saved of deps.savedLogins?.() ?? []) {
+        const edge = readyEdge(saved);
+        if (edge && existsSync(join(deps.dataDir, "audit", edge.loginTag))) open(saved, edge);
+      }
+      process.on("exit", flush);
       interval = setInterval(kick, timing.intervalMs);
       interval.unref?.();
       kick();
     },
     kick,
     retryNow() {
-      failures = 0;
-      blockedUntil = 0;
+      for (const lane of lanes.values()) {
+        lane.failures = 0;
+        lane.blockedUntil = 0;
+      }
       kick();
     },
     async stop() {
       stopped = true;
       clearInterval(interval);
-      await Promise.race([outbox.persist(), sleep(timing.stopBudgetMs, undefined, { ref: false })]);
+      process.off("exit", flush);
+      flush();
+      const drained = (async () => {
+        await running;
+        for (const lane of lanes.values()) await drainLane(lane, true);
+      })().catch((error) => log.error("audit pump failed", { error: String(error) }));
+      await Promise.race([drained, sleep(timing.stopBudgetMs, undefined, { ref: false })]);
     },
   };
 }

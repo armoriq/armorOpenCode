@@ -108,3 +108,36 @@ function errorText({ status, error, decision }: AuditInput): string | undefined 
   if (error !== null) return clip(error);
   return decision ? denialText(decision) : undefined;
 }
+
+export const MAX_ROW_BYTES = 3800;
+
+const rowBytes = (row: AuditRow) => Buffer.byteLength(JSON.stringify(row));
+
+function clipStrings(value: unknown, max: number): unknown {
+  if (typeof value === "string") return value.length > max ? `${value.slice(0, max)}...` : value;
+  if (Array.isArray(value)) return value.map((v) => clipStrings(v, max));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, clipStrings(v, max)]));
+  return value;
+}
+
+export function fitAuditRow(row: AuditRow, maxBytes = MAX_ROW_BYTES): AuditRow {
+  if (rowBytes(row) <= maxBytes) return row;
+  for (const max of [500, 200, 80, 20]) {
+    const clipped: AuditRow = {
+      ...row,
+      input: clipStrings(row.input, max) as Record<string, unknown>,
+      ...(row.output ? { output: clipStrings(row.output, max) as Record<string, unknown> } : {}),
+      ...(row.error_message ? { error_message: row.error_message.slice(0, max) } : {}),
+      ...(row.would_be_reason ? { would_be_reason: row.would_be_reason.slice(0, max) } : {}),
+    };
+    if (rowBytes(clipped) <= maxBytes) return clipped;
+  }
+  const { output: _output, ...rest } = row;
+  const policy = row.input[POLICY_KEY];
+  return {
+    ...rest,
+    input: { truncated: true, ...(policy && rowBytes({ ...rest, input: { [POLICY_KEY]: policy } }) <= maxBytes ? { [POLICY_KEY]: policy } : {}) },
+    ...(row.error_message ? { error_message: row.error_message.slice(0, 200) } : {}),
+    ...(row.would_be_reason ? { would_be_reason: row.would_be_reason.slice(0, 200) } : {}),
+  };
+}

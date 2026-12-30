@@ -105,7 +105,7 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
       expect(routes(backend)).not.toContain("POST /iap/enforce");
       expect(routes(backend)).not.toContain("POST /iap/verify-step");
 
-      const rows = backend.requests().filter((r) => r.path === "/iap/audit/batch").flatMap((r: any) => r.body.rows);
+      const rows = backend.requests().filter((r) => r.path === "/v1/audit").flatMap((r: any) => r.body.rows);
       const byTool = (tool: string) => rows.filter((r: any) => r.tool === tool);
       expect(byTool("bash").map((r: any) => r.status)).toEqual(["success"]);
       expect(byTool("bash")[0].plan_id).toBe("plan-1");
@@ -129,7 +129,7 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
       expect(routes(backend)).toContain("GET /policies/profiles/active");
       expect(routes(backend)).not.toContain("POST /iap/sdk/token");
       expect(routes(backend)).not.toContain("POST /iap/sdk/enforce");
-      const rows = backend.requests().filter((r) => r.path === "/iap/audit/batch").flatMap((r: any) => r.body.rows);
+      const rows = backend.requests().filter((r) => r.path === "/v1/audit").flatMap((r: any) => r.body.rows);
       expect(rows.map((r: any) => [r.tool, r.status, r.would_be ?? null, r.would_be_code ?? null])).toEqual([
         ["bash", "success", "block", "policy_forbid"],
         ["write", "success", null, null],

@@ -58,6 +58,9 @@ jobs:
         working-directory: ${{ env.PLUGIN_DIR }}
         run: bunx tsc --noEmit -p tsconfig.json
 
+      - name: Lint
+        run: bun run lint
+
       # The headless session and test/e2e drive the real OpenCode binary against a local stub model
       # and stub backend, so no model or ArmorIQ credentials are needed on the runner.
       - name: Install OpenCode

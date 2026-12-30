@@ -1,213 +1,315 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { startStandIn, type StandIn } from "@armoriq/sdk-next/plugin/testing";
+import { rowIdFor } from "../../src/io/audit-migrate.ts";
+import { readyEdge } from "../../src/io/edge.ts";
 import { createAuditPump, type AuditPump } from "../../src/pumps/audit.ts";
-import type { Login } from "../../src/types.ts";
-import { accepted, login, memoryLog, row, scratch, stubBackend, until, type Handler } from "../io/helpers/stub.ts";
+import type { AuditRow, Login } from "../../src/types.ts";
+import pkg from "../../package.json" with { type: "json" };
+import { login, memoryLog, row, scratch, until } from "../io/helpers/stub.ts";
 
-const FAST = { intervalMs: 20, minBackoffMs: 20, maxBackoffMs: 40 };
-let stub: ReturnType<typeof stubBackend> | undefined;
-let pump: AuditPump | undefined;
-afterEach(async () => {
-  await pump?.stop();
-  stub?.stop();
-  pump = stub = undefined;
+const FAST = { intervalMs: 60_000, minBackoffMs: 20, maxBackoffMs: 40 };
+let standIn: StandIn | undefined;
+let pumps: AuditPump[] = [];
+
+beforeAll(() => {
+  delete process.env.ARMORIQ_PROXY_URL;
+  delete process.env.ARMORIQ_CSRG_URL;
 });
 
-function setup(handler: Handler, opts: { current?: () => Login | null; timing?: object; dataDir?: string } = {}) {
-  stub = stubBackend(handler);
-  const backend = login(stub.url);
+afterEach(async () => {
+  for (const p of pumps) await p.stop();
+  pumps = [];
+  await standIn?.close();
+  standIn = undefined;
+  delete process.env.ARMORIQ_PROXY_URL;
+  delete process.env.ARMORIQ_CSRG_URL;
+});
+
+async function setup(opts: { current?: () => Login | null; dataDir?: string; timing?: object; saved?: () => Login[] } = {}) {
+  standIn ??= await startStandIn();
+  process.env.ARMORIQ_PROXY_URL = standIn.url;
+  process.env.ARMORIQ_CSRG_URL = standIn.url;
+  const me = login(standIn.url);
   const { log, lines } = memoryLog();
-  const relogins: string[] = [];
   const dataDir = opts.dataDir ?? scratch();
-  pump = createAuditPump({
+  const outcomes: [Login, unknown][] = [];
+  const pump = createAuditPump({
     dataDir,
-    login: opts.current ?? (() => backend),
+    login: opts.current ?? (() => me),
+    savedLogins: opts.saved,
     log,
-    relogin: (reason) => relogins.push(reason),
+    report: (from, outcome) => outcomes.push([from, outcome]),
     timing: opts.timing ?? FAST,
   });
-  return { stub, pump, lines, relogins, dataDir };
+  pumps.push(pump);
+  return { pump, me, lines, dataDir, outcomes, standIn };
 }
 
-const sentTools = () => stub!.batches.flat().map((r) => r.tool);
+const auditRequests = () => standIn!.requests.filter((r) => r.route === "audit");
+const sentRows = () => auditRequests().flatMap((r) => (r.body as { rows: AuditRow[] }).rows);
 
-describe("audit pump", () => {
-  test("kick sends queued rows once", async () => {
-    const { pump } = setup(accepted, { timing: { intervalMs: 60_000 } });
+describe("audit pump on the SDK audit queue", () => {
+  test("rows go to the proxy's /v1/audit through the SDK, with the key, the client and a row id each", async () => {
+    const { pump } = await setup();
     pump.enqueue(row("bash"));
     pump.enqueue(row("read"));
     pump.kick();
-    await until(() => stub!.batches.length === 1);
-    pump.kick();
-    await Bun.sleep(50);
-    expect(stub!.batches.map((b) => b.map((r) => r.tool))).toEqual([["bash", "read"]]);
+    await until(() => sentRows().length === 2);
+    const req = auditRequests()[0]!;
+    expect(req.method).toBe("POST");
+    expect(req.path).toBe("/v1/audit");
+    expect(req.headers["x-api-key"]).toBe("ak_live_test");
+    expect(req.headers["x-armoriq-client"]).toBe(`armoropencode/${pkg.version}`);
+    expect(req.headers["x-armoriq-monitor-aware"]).toBe("1");
+    expect(sentRows().map((r) => r.tool)).toEqual(["bash", "read"]);
+    for (const r of sentRows()) expect(r.client_row_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(sentRows().some((r) => "_enqueuedAt" in r)).toBe(false);
   });
 
-  test("batches carry at most 200 rows", async () => {
-    const { pump } = setup(accepted, { timing: { intervalMs: 60_000 } });
-    for (let i = 0; i < 450; i++) pump.enqueue(row(`t${i}`));
+  test("a round in which ArmorIQ defers every row ends the drain instead of looping", async () => {
+    const { pump } = await setup();
+    standIn!.answer("audit", (req) => ({ status: 200, body: { written: 0, failures: (req.body as { rows: unknown[] }).rows.map((_, index) => ({ index, error: "row timeout" })) } }));
+    pump.enqueue(row("slow"));
     pump.kick();
-    await until(() => stub!.batches.flat().length === 450);
-    expect(stub!.batches.map((b) => b.length)).toEqual([200, 200, 50]);
+    await until(() => auditRequests().length >= 1);
+    await Bun.sleep(300);
+    expect(auditRequests().length).toBe(1);
+    pump.kick();
+    await until(() => auditRequests().length === 2);
+    expect(sentRows().map((r) => r.tool)).toEqual(["slow", "slow"]);
   });
 
-  test("an invalid row is dead-lettered after one send while the rest are written", async () => {
-    const { pump, dataDir } = setup((rows) =>
-      Response.json({ written: rows.length - 1, failures: [{ index: rows.findIndex((r) => r.tool === "bad"), error: "invalid row: input must be an object" }] }),
-    );
+  test("a row ArmorIQ calls invalid goes to quarantine and is not sent again", async () => {
+    const { pump, me, dataDir } = await setup();
+    standIn!.answer("audit", (req) => {
+      const rows = (req.body as { rows: AuditRow[] }).rows;
+      const bad = rows.findIndex((r) => r.tool === "bad");
+      return { status: 200, body: { written: rows.length - (bad >= 0 ? 1 : 0), failures: bad >= 0 ? [{ index: bad, error: "invalid row: input must be an object" }] : [] } };
+    });
     pump.enqueue(row("good"));
     pump.enqueue(row("bad"));
-    pump.start();
-    await Bun.sleep(200);
-    expect(sentTools()).toEqual(["good", "bad"]);
-    await pump.stop();
-    const deadDir = join(dataDir, "outbox", "audit", "dead");
-    const dead = readdirSync(deadDir).map((f) => JSON.parse(readFileSync(join(deadDir, f), "utf8")));
-    expect(dead.map((d) => [d.item.tool, d.error])).toEqual([["bad", "invalid row: input must be an object"]]);
-  });
-
-  test("any other row failure is retried up to 10 attempts in total", async () => {
-    const { pump } = setup((rows) => Response.json({ written: 0, failures: rows.map((_, index) => ({ index, error: "row timeout" })) }));
-    pump.enqueue(row("slow"));
-    pump.start();
-    await until(() => stub!.batches.length >= 10);
-    await Bun.sleep(150);
-    expect(sentTools()).toEqual(Array(10).fill("slow"));
-  });
-
-  test("a 2xx without failures is a failed send: the row is kept and resent", async () => {
-    let calls = 0;
-    const { pump } = setup((rows) => (++calls === 1 ? Response.json({ written: rows.length }) : accepted(rows)));
-    pump.enqueue(row("bash"));
-    pump.start();
-    await until(() => stub!.batches.length === 2);
+    pump.kick();
+    await until(() => auditRequests().length === 1);
     await Bun.sleep(100);
-    expect(sentTools()).toEqual(["bash", "bash"]);
+    pump.kick();
+    await Bun.sleep(150);
+    expect(sentRows().map((r) => r.tool)).toEqual(["good", "bad"]);
+    const quarantine = join(dataDir, "audit", readyEdge(me)!.loginTag, "quarantine.jsonl");
+    expect(readFileSync(quarantine, "utf8")).toContain("invalid row: input must be an object");
   });
 
-  for (const status of [400, 422]) {
-    test(`a whole-request ${status} keeps every row and retries it, dead-lettering nothing`, async () => {
-      let calls = 0;
-      const { pump, dataDir } = setup((rows) => (++calls <= 2 ? new Response("bad envelope", { status }) : accepted(rows)));
-      for (const tool of ["a", "b", "c"]) pump.enqueue(row(tool));
-      pump.start();
-      await until(() => stub!.batches.some((b) => b.length === 3) && calls >= 3);
-      await pump.stop();
-      expect(stub!.batches.map((b) => b.length)).toEqual([3, 3, 3]);
-      expect(existsSync(join(dataDir, "outbox", "audit", "dead"))).toBe(false);
-    });
+  test("a 429 holds the login's queue back for the backoff, even when kicked", async () => {
+    const { pump } = await setup({ timing: { intervalMs: 60_000, minBackoffMs: 400, maxBackoffMs: 800 } });
+    standIn!.answer("audit", () => ({ status: 429, headers: { "retry-after": "1" } }));
+    pump.enqueue(row("bash"));
+    pump.kick();
+    await until(() => auditRequests().length === 1);
+    pump.kick();
+    await Bun.sleep(150);
+    expect(auditRequests().length).toBe(1);
+  });
+
+  test("rows written under one login ship with that login's key after the login changes", async () => {
+    standIn = await startStandIn();
+    const a = login(standIn.url, "ak_live_aaaa");
+    const b = login(standIn.url, "ak_live_bbbb");
+    let current: Login = a;
+    standIn.answer("audit", () => ({ status: 503 }));
+    const { pump } = await setup({ current: () => current });
+    pump.enqueue(row("from-a"));
+    pump.kick();
+    await until(() => auditRequests().length >= 1);
+    standIn.answer("audit", () => ({ status: 200, body: { failures: [] } }));
+    current = b;
+    pump.enqueue(row("from-b"));
+    await Bun.sleep(60);
+    pump.retryNow();
+    const keysFor = (tool: string) => auditRequests().filter((r) => (r.body as { rows: AuditRow[] }).rows.some((x) => x.tool === tool)).map((r) => r.headers["x-api-key"]);
+    await until(() => keysFor("from-b").length > 0 && keysFor("from-a").length > 1);
+    expect(new Set(keysFor("from-a"))).toEqual(new Set(["ak_live_aaaa"]));
+    expect(new Set(keysFor("from-b"))).toEqual(new Set(["ak_live_bbbb"]));
+  });
+
+  test("a rejected key's lane is reported for its own login and dropped, while the new login's rows ship", async () => {
+    standIn = await startStandIn();
+    const a = login(standIn.url, "ak_live_aaaa");
+    const b = login(standIn.url, "ak_live_bbbb");
+    let current: Login = a;
+    standIn.answer("audit", () => ({ status: 503 }));
+    const { pump, outcomes } = await setup({ current: () => current });
+    pump.enqueue(row("from-a"));
+    pump.kick();
+    await until(() => auditRequests().length >= 1);
+    standIn.answer("audit", (req) =>
+      req.headers["x-api-key"] === "ak_live_aaaa" ? { status: 401, body: { code: "key_rejected" } } : { status: 200, body: { failures: [] } },
+    );
+    current = b;
+    pump.enqueue(row("from-b"));
+    pump.retryNow();
+    await until(() => sentRows().some((r) => r.tool === "from-b") && auditRequests().filter((r) => r.headers["x-api-key"] === "ak_live_aaaa").length >= 2);
+    const triedA = auditRequests().filter((r) => r.headers["x-api-key"] === "ak_live_aaaa").length;
+    pump.retryNow();
+    await Bun.sleep(150);
+    expect(auditRequests().filter((r) => r.headers["x-api-key"] === "ak_live_aaaa").length).toBe(triedA);
+    const rejected = outcomes.filter(([, o]) => (o as Error).name === "KeyRejectedError");
+    expect(rejected.length).toBe(1);
+    expect(rejected[0]![0].apiKey).toBe("ak_live_aaaa");
+    expect(outcomes.filter(([from]) => from.apiKey === "ak_live_bbbb").every(([, o]) => !(o instanceof Error))).toBe(true);
+  });
+
+  test("after a restart, rows of an earlier login whose key is still saved ship with that key", async () => {
+    standIn = await startStandIn();
+    const a = login(standIn.url, "ak_live_aaaa");
+    const b = login(standIn.url, "ak_live_bbbb");
+    const dataDir = scratch();
+    standIn.answer("audit", () => ({ status: 429, headers: { "retry-after": "60" } }));
+    const first = await setup({ dataDir, current: () => a, timing: { intervalMs: 60_000, minBackoffMs: 60_000, maxBackoffMs: 60_000 } });
+    first.pump.enqueue(row("from-a"));
+    first.pump.kick();
+    await until(() => auditRequests().length === 1);
+    await first.pump.stop();
+    standIn.answer("audit", () => ({ status: 200, body: { failures: [] } }));
+    const before = auditRequests().length;
+    const second = await setup({ dataDir, current: () => b, saved: () => [a, b] });
+    second.pump.start();
+    await until(() => auditRequests().slice(before).some((r) => r.headers["x-api-key"] === "ak_live_aaaa"));
+    expect(auditRequests().at(-1)!.body).toMatchObject({ rows: [{ tool: "from-a" }] });
+  });
+
+  test("after a restart, rows of an earlier login whose key ArmorIQ rejects are tried once and the lane is dropped", async () => {
+    standIn = await startStandIn();
+    const a = login(standIn.url, "ak_live_aaaa");
+    const b = login(standIn.url, "ak_live_bbbb");
+    const dataDir = scratch();
+    standIn.answer("audit", () => ({ status: 429, headers: { "retry-after": "60" } }));
+    const first = await setup({ dataDir, current: () => a, timing: { intervalMs: 60_000, minBackoffMs: 60_000, maxBackoffMs: 60_000 } });
+    first.pump.enqueue(row("from-a"));
+    first.pump.kick();
+    await until(() => auditRequests().length === 1);
+    await first.pump.stop();
+    standIn.answer("audit", (req) =>
+      req.headers["x-api-key"] === "ak_live_aaaa" ? { status: 401, body: { code: "key_rejected" } } : { status: 200, body: { failures: [] } },
+    );
+    const before = auditRequests().length;
+    const second = await setup({ dataDir, current: () => b, saved: () => [a, b] });
+    second.pump.start();
+    second.pump.enqueue(row("from-b"));
+    second.pump.kick();
+    await until(() => sentRows().some((r) => r.tool === "from-b") && auditRequests().length - before >= 2);
+    second.pump.retryNow();
+    await Bun.sleep(150);
+    expect(auditRequests().slice(before).filter((r) => r.headers["x-api-key"] === "ak_live_aaaa").length).toBe(1);
+    expect(second.outcomes.filter(([, o]) => o instanceof Error).map(([from]) => from.apiKey)).toEqual(["ak_live_aaaa"]);
+  });
+
+  test("signed out, nothing is queued or sent", async () => {
+    const { pump, dataDir } = await setup({ current: () => null });
+    pump.enqueue(row("bash"));
+    pump.kick();
+    await Bun.sleep(100);
+    expect(auditRequests().length).toBe(0);
+    expect(existsSync(join(dataDir, "audit"))).toBe(false);
+  });
+
+  test("a row too large for one queue line is cut down and still sent", async () => {
+    const { pump } = await setup();
+    pump.enqueue(row("write", { input: { content: "x".repeat(20_000), filePath: "/tmp/a" }, output: { title: "write", output: "y".repeat(5_000) } }));
+    pump.kick();
+    await until(() => sentRows().length === 1);
+    const sent = sentRows()[0]!;
+    expect(Buffer.byteLength(JSON.stringify(sent))).toBeLessThan(4000);
+    expect(sent.tool).toBe("write");
+    expect(String(sent.input.filePath)).toBe("/tmp/a");
+  });
+
+  test("stop sends the rows queued since the last drain before it returns", async () => {
+    const { pump } = await setup();
+    pump.start();
+    await Bun.sleep(50);
+    pump.enqueue(row("blocked-at-exit"));
+    const started = Date.now();
+    await pump.stop();
+    expect(Date.now() - started).toBeLessThan(2_500);
+    expect(sentRows().map((r) => r.tool)).toEqual(["blocked-at-exit"]);
+  });
+
+  test("rows a held-back pump still has at stop are sent by the next pump on the same data dir", async () => {
+    const dataDir = scratch();
+    const first = await setup({ dataDir, timing: { intervalMs: 60_000, minBackoffMs: 60_000, maxBackoffMs: 60_000 } });
+    standIn!.answer("audit", () => ({ status: 429, headers: { "retry-after": "60" } }));
+    first.pump.enqueue(row("left-behind"));
+    first.pump.kick();
+    await until(() => auditRequests().length === 1);
+    const started = Date.now();
+    await first.pump.stop();
+    expect(Date.now() - started).toBeLessThan(2_500);
+    expect(auditRequests().length).toBe(1);
+    standIn!.answer("audit", () => ({ status: 200, body: { failures: [] } }));
+    const second = await setup({ dataDir });
+    second.pump.kick();
+    await until(() => sentRows().filter((r) => r.tool === "left-behind").length === 2);
+  });
+});
+
+describe("moving the SDK 0.8 outbox into the audit queue", () => {
+  function seedOutbox(dataDir: string, lines: unknown[]) {
+    const dir = join(dataDir, "outbox", "audit");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "999999-abcdef012345.jsonl");
+    writeFileSync(file, lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
+    return file;
   }
 
-  test("a batch too large for the backend is split, and a row too large alone is kept rather than dead-lettered", async () => {
-    const { pump, dataDir } = setup((rows) =>
-      rows.some((r) => r.tool === "huge") ? new Response("payload too large", { status: 413 }) : accepted(rows),
-    );
-    for (const tool of ["a", "b", "huge", "c", "d"]) pump.enqueue(row(tool));
-    pump.start();
-    await until(() => ["a", "b", "c", "d"].every((t) => stub!.batches.some((b) => b.length > 0 && b.every((r) => r.tool !== "huge") && b.some((r) => r.tool === t))));
-    await until(() => stub!.batches.filter((b) => b.length === 1 && b[0]!.tool === "huge").length >= 2);
-    await pump.stop();
-    const written = stub!.batches.filter((b) => b.every((r) => r.tool !== "huge")).flat().map((r) => r.tool);
-    expect(written.sort()).toEqual(["a", "b", "c", "d"]);
-    expect(existsSync(join(dataDir, "outbox", "audit", "dead"))).toBe(false);
-  });
-
-  test("after a split, batches grow back to 200 rows while the queue stays busy", async () => {
-    let calls = 0;
-    const { pump } = setup((rows) => (++calls === 1 ? new Response("payload too large", { status: 413 }) : accepted(rows)), {
-      timing: { intervalMs: 60_000 },
-    });
-    for (let i = 0; i < 1000; i++) pump.enqueue(row(`t${i}`));
-    pump.kick();
-    await until(() => stub!.batches.slice(1).flat().length === 1000);
-    expect(stub!.batches.map((b) => b.length)).toEqual([200, 100, 200, 200, 200, 200, 100]);
-  });
-
-  test("Retry-After is capped at the longest backoff", async () => {
-    let calls = 0;
-    const { pump } = setup((rows) => (++calls === 1 ? new Response("busy", { status: 503, headers: { "retry-after": "86400" } }) : accepted(rows)), {
-      timing: { intervalMs: 20, minBackoffMs: 20, maxBackoffMs: 100 },
-    });
-    pump.enqueue(row("bash"));
-    pump.start();
-    await until(() => stub!.batches.length === 2, 1000);
-  });
-
-  test("Retry-After holds the pump back even when kicked", async () => {
-    let calls = 0;
-    const { pump } = setup((rows) => (++calls === 1 ? new Response("busy", { status: 503, headers: { "retry-after": "1" } }) : accepted(rows)), {
-      timing: { ...FAST, maxBackoffMs: 5000 },
-    });
-    pump.enqueue(row("bash"));
-    pump.start();
-    await until(() => stub!.batches.length === 1);
-    for (let i = 0; i < 10; i++) {
-      pump.kick();
-      await Bun.sleep(50);
-    }
-    expect(stub!.batches.length).toBe(1);
-    await until(() => stub!.batches.length === 2, 2000);
-  });
-
-  test("relogin_required stops sending until the login changes", async () => {
-    let current: Login | null = null;
-    const { pump, relogins } = setup(
-      (rows, req) =>
-        req.headers.get("x-api-key") === "ak_live_old" ? Response.json({ error: "relogin_required" }, { status: 403 }) : accepted(rows),
-      { current: () => current },
-    );
-    current = login(stub!.url, "ak_live_old");
-    pump.enqueue(row("bash"));
-    pump.start();
-    await until(() => stub!.batches.length === 1);
-    await Bun.sleep(150);
-    expect([stub!.batches.length, relogins]).toEqual([1, ["relogin_required"]]);
-    current = login(stub!.url, "ak_live_new");
-    await until(() => stub!.batches.length === 2);
-    expect(stub!.headers[1]!.get("x-api-key")).toBe("ak_live_new");
-  });
-
-  test("only one request is in flight however often the pump is kicked", async () => {
-    let inFlight = 0;
-    let peak = 0;
-    const { pump } = setup(async (rows) => {
-      peak = Math.max(peak, ++inFlight);
-      await Bun.sleep(40);
-      inFlight--;
-      return accepted(rows);
-    });
-    pump.start();
-    for (let i = 0; i < 20; i++) {
-      pump.enqueue(row(`t${i}`));
-      pump.kick();
-      await Bun.sleep(5);
-    }
-    await until(() => stub!.batches.flat().length === 20);
-    expect(peak).toBe(1);
-  });
-
-  test("logged out, nothing is sent", async () => {
-    const { pump } = setup(accepted, { current: () => null });
-    pump.enqueue(row("bash"));
-    pump.start();
-    await Bun.sleep(100);
-    expect(stub!.batches).toEqual([]);
-  });
-
-  test("stop sends nothing, returns within 200 ms, and leaves rows for the next process", async () => {
+  test("unsent rows of the signed-in user, and rows naming no user, ship once under that login; other users' rows stay until that user signs in", async () => {
     const dataDir = scratch();
-    const first = setup(accepted, { timing: { intervalMs: 60_000 }, dataDir });
-    for (let i = 0; i < 3; i++) first.pump.enqueue(row(`t${i}`));
-    const started = performance.now();
-    await first.pump.stop();
-    expect(performance.now() - started).toBeLessThan(200);
-    expect(stub!.batches).toEqual([]);
-    stub!.stop();
+    const file = seedOutbox(dataDir, [
+      { t: "a", id: "999999-abcdef012345.0", n: 0, v: row("mine", { user_id: "user-1" }) },
+      { t: "a", id: "999999-abcdef012345.1", n: 0, v: row("acked", { user_id: "user-1" }) },
+      { t: "k", ids: ["999999-abcdef012345.1"] },
+      { t: "a", id: "999999-abcdef012345.2", n: 3, v: row("nobody") },
+      { t: "a", id: "999999-abcdef012345.3", n: 0, v: row("theirs", { user_id: "someone-else" }) },
+    ]);
+    const { pump, lines } = await setup({ dataDir });
+    pump.kick();
+    await until(() => sentRows().length === 2);
+    expect(sentRows().map((r) => [r.tool, r.client_row_id])).toEqual([
+      ["mine", rowIdFor("999999-abcdef012345.0")],
+      ["nobody", rowIdFor("999999-abcdef012345.2")],
+    ]);
+    expect(lines.find((l) => l.message.startsWith("left audit rows"))?.extra).toEqual({ left: 1 });
+    await pump.stop();
+    const again = await setup({ dataDir });
+    again.pump.kick();
+    await Bun.sleep(150);
+    expect(sentRows().length).toBe(2);
+    await again.pump.stop();
+    const other = { ...login(standIn!.url, "ak_live_other"), userId: "someone-else" };
+    const theirs = await setup({ dataDir, current: () => other });
+    theirs.pump.kick();
+    await until(() => sentRows().length === 3);
+    expect(auditRequests().at(-1)!.headers["x-api-key"]).toBe("ak_live_other");
+    expect(sentRows().at(-1)!.client_row_id).toBe(rowIdFor("999999-abcdef012345.3"));
+    expect(existsSync(file)).toBe(false);
+  });
 
-    const next = setup(accepted, { timing: { intervalMs: 60_000 }, dataDir });
-    next.pump.kick();
-    await until(() => stub!.batches.flat().length === 3);
-    expect(sentTools()).toEqual(["t0", "t1", "t2"]);
+  test("an outbox file of a process still running is left alone", async () => {
+    const dataDir = scratch();
+    const dir = join(dataDir, "outbox", "audit");
+    mkdirSync(dir, { recursive: true });
+    const live = join(dir, `${process.ppid}-abcdef012345.jsonl`);
+    writeFileSync(live, `${JSON.stringify({ t: "a", id: "x.0", n: 0, v: row("live") })}\n`);
+    const { pump } = await setup({ dataDir });
+    pump.kick();
+    await Bun.sleep(150);
+    expect(sentRows().length).toBe(0);
+    expect(existsSync(live)).toBe(true);
+  });
+
+  test("row ids are stable UUIDs, so a row moved twice is still one row to ArmorIQ", () => {
+    expect(rowIdFor("1-a.0")).toBe(rowIdFor("1-a.0"));
+    expect(rowIdFor("1-a.0")).not.toBe(rowIdFor("1-a.1"));
+    expect(rowIdFor("1-a.0")).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 });

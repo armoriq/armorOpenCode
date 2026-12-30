@@ -1,4 +1,4 @@
-import { getCredentialsPath, loadLoginContext } from "@armoriq/sdk/dist/credentials.js";
+import { getCredentialsPath, getProfile, loadLoginContext, profileNames } from "@armoriq/sdk/dist/credentials.js";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -66,6 +66,18 @@ export function readLogin(env: Env, configuredBackend?: string): Login | null {
     : saved;
   if (!identity) return null;
   return { backend, ...identity, ...deviceIdentity(env, dirname(credentialsPath)) };
+}
+
+export function savedLogins(env: Env = process.env): Login[] {
+  try {
+    const device = deviceIdentity(env, dirname(getCredentialsPath()));
+    return profileNames().flatMap((name) => {
+      const p = getProfile(name);
+      return p ? [{ backend: trimTrailingSlashes(p.backend), apiKey: p.apiKey, userId: p.userId, orgId: p.orgId, email: p.email, ...device }] : [];
+    });
+  } catch {
+    return [];
+  }
 }
 
 // SDK loadLoginContext + ~/.armoriq/device-id, read at setup and on file change; current() never touches disk.
