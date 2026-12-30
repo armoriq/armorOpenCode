@@ -9,7 +9,17 @@ To release, open a pull request that sets `version` in `package.json` and rename
 ### Added
 - The plugin is published to npm as `@armoriq/armoropencode`. When a release is cut, the Release workflow publishes that version to npm, with provenance, once its GitHub release exists. It publishes the commit the release tag names, never a later one, and it runs in the `npm-publish` environment through npm trusted publishing, so no long-lived token is stored. The first publish, before the package exists on npm, takes a token scoped to this package from that environment's `NPM_TOKEN` secret, which is revoked afterwards. `opencode plugin add @armoriq/armoropencode` installs it on OpenCode 2, and `"plugin": ["@armoriq/armoropencode"]` on OpenCode 1. An npm install does not update itself.
 
+### Changed
+- The plugin moves from `@armoriq/sdk` 0.8.24 to 1.1.1, and every ArmorIQ call goes through the SDK's plugin entry, one connection per login, to the `/v1` routes: audit rows through the SDK audit queue, the workspace policy bundle through the SDK bundle store, the login's state through the SDK posture, intent tokens through a token keeper that mints, re-anchors and revokes, held calls through one `/v1/check`, and the workspace mode, usage and traces through the login's edge. The plugin's own requests to the `/iap` routes, its audit outbox and its health probe are gone; rows still in the outbox move to the SDK queue and are sent from there. A lint rule and a CI step keep the plugin's source off the network outside the SDK.
+- With the ArmorIQ backend unreachable, a write or shell call now waits up to 2.5 s before it is blocked `backend_unreachable`, instead of 2 s: it waits out the SDK's hook budget on the policy bundle fetch rather than the old health probe. Reads still run at once.
+- A slow or failing token request leaves the plan pending while the plugin keeps trying; a plan ArmorIQ refuses is dropped, and the reply says why.
+
 ### Fixed
+- Audit rows written just before OpenCode exits, including on `Ctrl+C` or `SIGTERM` to `opencode serve` on OpenCode 1, are sent before the process ends.
+- After a change of ArmorIQ login, calls no longer run on the earlier login's intent token, and that token is revoked.
+- After a switch from Quiet to Block, the first turn already asks the model to register a plan.
+- A revoked API key and an exhausted quota are reported as such, not as an unreachable backend. A request ArmorIQ refuses as bad data no longer marks the backend unreachable.
+- A re-run of the stable installer over a staging install says it moved the install to production, instead of reading like a question.
 - Calls held for approval reach ArmorIQ's audit log. They were sent with the status `held`, which ArmorIQ has refused from plugins since 2026-11-20, so the rows were dropped; they are now sent as `blocked`, with `approval_required` in the error message. A plan revision no longer sends its own `held` row; ArmorIQ records the re-anchor.
 - Revoking a plan (`trust_revoke`, and the revoke when a session is deleted) and re-anchoring a revised plan now send the intent token the backend issued for that plan. They sent a placeholder before, so every revoke failed. The token is kept with the session snapshot, so it survives a restart. A session restored from a snapshot written by an earlier version has no token: its next side-effecting call asks the model to register the plan again, and the revision that follows skips the re-anchor.
 
