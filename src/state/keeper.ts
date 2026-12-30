@@ -22,6 +22,7 @@ export type Registered =
   | { kind: "pending"; reason: string | null };
 export type Revoked = { ok: true; revoked: boolean } | { ok: false; reason: string };
 export const NOT_HELD = "this session holds no intent token";
+export const LOGIN_CHANGED = "the ArmorIQ login changed";
 
 export interface Keeper extends Pump {
   register(login: Login, sessionId: SessionID, plan: Plan): Promise<Registered>;
@@ -83,6 +84,7 @@ export function createKeeper(deps: {
   const inflight = new Set<Promise<unknown>>();
   const ticking = new Map<SessionID, Promise<void>>();
   const again = new Set<SessionID>();
+  const switched = new Map<SessionID, string>();
   const failures = new Map<SessionID, { error: string; refusal: string | null }>();
   let timer: ReturnType<typeof setInterval> | null = null;
   let running: Promise<void> | null = null;
@@ -126,19 +128,30 @@ export function createKeeper(deps: {
     return false;
   }
 
-  function adopt(login: Login, edge: ReadyEdge, sessionId: SessionID, record: SessionRecord | null): void {
-    if (!sessions.has(sessionId)) return;
+  function replaced(edge: ReadyEdge): boolean {
+    const now = readyEdge(deps.login());
+    return now !== null && now.loginTag !== edge.loginTag;
+  }
+
+  function adopt(login: Login, edge: ReadyEdge, sessionId: SessionID, record: SessionRecord | null): boolean {
+    if (!sessions.has(sessionId)) return false;
     const plan = sessions.get(sessionId).plan;
-    if (!plan) return;
+    if (!plan) return false;
+    const state = record?.state;
+    const ours = planHashIn(state) === plan.hash;
+    if (replaced(edge)) {
+      switched.set(sessionId, edge.loginTag);
+      if (state?.kind === "active") void track(revokeWith(login, sessionId, LOGIN_CHANGED, state.token.jwtToken));
+      return false;
+    }
     const previous = mintedBy.get(sessionId);
     if (previous && readyEdge(previous)?.loginTag !== edge.loginTag) {
       mintedBy.delete(sessionId);
+      switched.set(sessionId, readyEdge(previous)?.loginTag ?? "");
       void track(revokeWith(previous, sessionId, "the ArmorIQ login changed"));
     } else if (!previous) {
       revokeRestored(edge, sessionId);
     }
-    const state = record?.state;
-    const ours = planHashIn(state) === plan.hash;
     if (ours && state?.kind === "active") {
       mintedBy.set(sessionId, login);
       sessions.mirror(sessionId, state.token.planId, tokenOf(state.token, edge.loginTag));
@@ -147,6 +160,7 @@ export function createKeeper(deps: {
     } else {
       sessions.mirror(sessionId, "", null);
     }
+    return true;
   }
 
   function revokeRestored(edge: ReadyEdge, sessionId: SessionID): void {
@@ -199,7 +213,10 @@ export function createKeeper(deps: {
         .catch((error) => log.error("keeper tick failed", { sessionID: sessionId, error: String(error) }))
         .finally(() => {
           ticking.delete(sessionId);
-          if (again.delete(sessionId) && !stopped) void tickOne(login, edge, store, sessionId);
+          if (!again.delete(sessionId) || stopped) return;
+          const next = deps.login();
+          const nextEdge = readyEdge(next);
+          if (next && nextEdge) void tickOne(next, nextEdge, storeOf(nextEdge), sessionId);
         }),
     );
     ticking.set(sessionId, run);
@@ -236,12 +253,13 @@ export function createKeeper(deps: {
     return queued;
   }
 
-  async function revokeWith(login: Login, sessionId: SessionID, reason: string): Promise<Revoked> {
+  async function revokeWith(login: Login, sessionId: SessionID, reason: string, only?: string): Promise<Revoked> {
     const edge = readyEdge(login);
     if (!edge) return { ok: false, reason: "ArmorIQ is not signed in" };
     const store = storeOf(edge);
     let held: Holding | null = null;
     const marked = await change(store, sessionId, (r) => {
+      if (only !== undefined && (!holding(r.state) || r.state.token.jwtToken !== only)) return null;
       if (holding(r.state)) held = r.state;
       else if (r.state.kind !== "pending" && r.state.kind !== "too_large") return null;
       return { ...r, state: { kind: "revoked", at: clock() } };
@@ -279,6 +297,8 @@ export function createKeeper(deps: {
       const planHash = plugin().planHashOf(sdkPlan);
       const now = clock();
       failures.delete(sessionId);
+      switched.delete(sessionId);
+      const lost = () => switched.get(sessionId) === edge.loginTag;
       let prior: Holding | null = null;
       const wrote = await change(store, sessionId, (r) => {
         prior = holding(r.state) && now < r.state.token.expiresAt * 1000 ? r.state : null;
@@ -295,11 +315,17 @@ export function createKeeper(deps: {
       void kick();
       const deadline = Date.now() + (deps.registerWaitMs ?? REGISTER_WAIT_MS);
       for (;;) {
+        if (replaced(edge)) {
+          await Promise.race([ticking.get(sessionId), new Promise((r) => setTimeout(r, Math.max(0, deadline - Date.now())))]);
+          if (!replaced(edge)) continue;
+          await revokeWith(login, sessionId, LOGIN_CHANGED);
+          return { kind: "pending", reason: LOGIN_CHANGED };
+        }
         const record = await store.read(sessionId);
         const state = record?.state;
         const current = planHashIn(state) === plan.hash;
         if (current && state?.kind === "active") {
-          adopt(login, edge, sessionId, record);
+          if (!adopt(login, edge, sessionId, record) || lost()) return { kind: "pending", reason: lost() ? LOGIN_CHANGED : null };
           return { kind: "active", token: tokenOf(state.token, edge.loginTag) };
         }
         if (current && state?.kind === "too_large") return { kind: "too_large", kept: await keep() };
@@ -308,6 +334,7 @@ export function createKeeper(deps: {
           const failed = failures.get(sessionId);
           return failed?.refusal ? { kind: "refused", reason: failed.refusal, kept: await keep() } : { kind: "pending", reason: failed?.error ?? null };
         }
+        if (!current && lost()) return { kind: "pending", reason: LOGIN_CHANGED };
         if (!current || Date.now() >= deadline) return { kind: "pending", reason: current ? null : "a newer plan replaced this one" };
         await new Promise((r) => setTimeout(r, POLL_MS));
       }
@@ -323,6 +350,7 @@ export function createKeeper(deps: {
       activity.delete(sessionId);
       flushed.delete(sessionId);
       failures.delete(sessionId);
+      switched.delete(sessionId);
       if (!owner) return;
       void track(
         revokeWith(owner, sessionId, "opencode session deleted").then(async (r) => {

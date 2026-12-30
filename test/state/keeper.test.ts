@@ -253,6 +253,27 @@ describe("token keeper across a login change", () => {
     return { a, b, sessions, dataDir, sessionsDir, lines, make, switchTo: (l: Login) => void (current = l) };
   }
 
+  function gatedMint() {
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    let held = 0;
+    const csrg = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/v1/tokens") {
+          held += 1;
+          await gate;
+        }
+        const res = await fetch(standIn!.url + url.pathname + url.search, { method: req.method, headers: req.headers, body: await req.arrayBuffer() });
+        return new Response(await res.arrayBuffer(), { status: res.status, headers: res.headers });
+      },
+    });
+    process.env.ARMORIQ_CSRG_URL = `http://127.0.0.1:${csrg.port}`;
+    return { open, held: () => held, csrg };
+  }
+
   test("a kick after switching logins revokes the old token with the old key, and the next plan mints with the new key", async () => {
     minted = 0;
     const { a, b, sessions, dataDir, make, switchTo } = await twoLogins();
@@ -272,6 +293,153 @@ describe("token keeper across a login change", () => {
     expect(routed("mint").map(keyOf)).toEqual(["ak_live_A", "ak_live_B"]);
     expect(routed("revoke")).toHaveLength(1);
   });
+
+  test("a mint for the old login that lands after a switch is revoked with the old key and never mirrored", async () => {
+    minted = 0;
+    const { a, b, sessions, dataDir, make, switchTo } = await twoLogins();
+    const { open, held, csrg } = gatedMint();
+    try {
+      const keeper = make();
+      sessions.open(S1, null, "enforce");
+      const p = plan("h1");
+      sessions.setPlan(S1, p, { status: "pending" });
+      const registered = keeper.register(a, S1, p);
+      await until(() => held() === 1);
+      switchTo(b);
+      keeper.kick();
+      await until(() => sessions.get(S1).token === null);
+      open();
+      await until(() => routed("revoke").length === 1 && recordState(dataDir, a) === "revoked");
+      expect(routed("revoke").map((q) => [keyOf(q), (q.body as { token?: unknown }).token])).toEqual([["ak_live_A", "jwt-1"]]);
+      expect(await registered).toEqual({ kind: "pending", reason: "the ArmorIQ login changed" });
+      expect(sessions.get(S1).token).toBeNull();
+      sessions.setPlan(S1, p, { status: "pending" });
+      expect((await keeper.register(b, S1, p)).kind).toBe("active");
+      expect(sessions.get(S1).token).toMatchObject({ status: "active", jwt: "jwt-2", loginTag: readyEdge(b)!.loginTag });
+      expect(routed("revoke")).toHaveLength(1);
+    } finally {
+      csrg.stop(true);
+    }
+  }, 20_000);
+
+  test("a switch away and back before the mint lands keeps the token, and register reports it active", async () => {
+    minted = 0;
+    const { a, b, sessions, make, switchTo } = await twoLogins();
+    const { open, held, csrg } = gatedMint();
+    try {
+      const keeper = make();
+      sessions.open(S1, null, "enforce");
+      const p = plan("h1");
+      sessions.setPlan(S1, p, { status: "pending" });
+      const registered = keeper.register(a, S1, p);
+      await until(() => held() === 1);
+      switchTo(b);
+      keeper.kick();
+      await Bun.sleep(150);
+      switchTo(a);
+      open();
+      expect((await registered).kind).toBe("active");
+      expect(sessions.get(S1).token).toMatchObject({ status: "active", jwt: "jwt-1", loginTag: readyEdge(a)!.loginTag });
+      expect(routed("revoke")).toHaveLength(0);
+    } finally {
+      csrg.stop(true);
+    }
+  }, 20_000);
+
+  test("a switch away and back inside one poll, after the old token was revoked, is still reported as a login change", async () => {
+    minted = 0;
+    const { a, b, sessions, dataDir, make, switchTo } = await twoLogins();
+    const { open, held, csrg } = gatedMint();
+    try {
+      const keeper = make();
+      sessions.open(S1, null, "enforce");
+      const p = plan("h1");
+      sessions.setPlan(S1, p, { status: "pending" });
+      const registered = keeper.register(a, S1, p);
+      await until(() => held() === 1);
+      switchTo(b);
+      open();
+      await until(() => recordState(dataDir, a) === "revoked");
+      switchTo(a);
+      expect(await registered).toEqual({ kind: "pending", reason: "the ArmorIQ login changed" });
+      expect(sessions.get(S1).token).toBeNull();
+    } finally {
+      csrg.stop(true);
+    }
+  }, 20_000);
+
+  test("a register that gives up on a login change leaves the old login revoked, so switching back never brings its token in", async () => {
+    minted = 0;
+    const { a, b, sessions, dataDir, make, switchTo } = await twoLogins();
+    const { open, held, csrg } = gatedMint();
+    try {
+      const keeper = make();
+      sessions.open(S1, null, "enforce");
+      const p = plan("h1");
+      sessions.setPlan(S1, p, { status: "pending" });
+      const registered = keeper.register(a, S1, p);
+      await until(() => held() === 1);
+      switchTo(b);
+      keeper.kick();
+      expect(await registered).toEqual({ kind: "pending", reason: "the ArmorIQ login changed" });
+      expect(recordState(dataDir, a)).toBe("revoked");
+      switchTo(a);
+      open();
+      await until(() => routed("mint").length === 1);
+      keeper.kick();
+      await keeper.stop();
+      expect(recordState(dataDir, a)).toBe("revoked");
+      expect(sessions.get(S1).token).toBeNull();
+      expect(sessions.get(S1).plan?.id).toBe("");
+      expect(routed("mint")).toHaveLength(1);
+    } finally {
+      csrg.stop(true);
+    }
+  }, 20_000);
+
+  test("a mint for a plan the session has since replaced is revoked when it lands after a switch", async () => {
+    minted = 0;
+    const { a, b, sessions, dataDir, make, switchTo } = await twoLogins();
+    const { open, held, csrg } = gatedMint();
+    try {
+      const keeper = make();
+      sessions.open(S1, null, "enforce");
+      const p = plan("h1");
+      sessions.setPlan(S1, p, { status: "pending" });
+      expect(await keeper.register(a, S1, p)).toEqual({ kind: "pending", reason: null });
+      expect(held()).toBe(1);
+      sessions.setPlan(S1, plan("h2"), { status: "pending" });
+      switchTo(b);
+      open();
+      await until(() => routed("revoke").length === 1 && recordState(dataDir, a) === "revoked");
+      expect(routed("revoke").map((q) => [keyOf(q), (q.body as { token?: unknown }).token])).toEqual([["ak_live_A", "jwt-1"]]);
+      expect(sessions.get(S1).token).toEqual({ status: "pending" });
+    } finally {
+      csrg.stop(true);
+    }
+  }, 20_000);
+
+  test("a mint that lands while no login is current is kept, not revoked as a login change", async () => {
+    minted = 0;
+    const { a, sessions, make, switchTo } = await twoLogins();
+    const { open, held, csrg } = gatedMint();
+    try {
+      const keeper = make();
+      sessions.open(S1, null, "enforce");
+      const p = plan("h1");
+      sessions.setPlan(S1, p, { status: "pending" });
+      const registered = keeper.register(a, S1, p);
+      await until(() => held() === 1);
+      switchTo(null as unknown as Login);
+      open();
+      const answer = await registered;
+      expect(answer.kind).toBe("active");
+      expect(sessions.get(S1).token).toMatchObject({ status: "active", jwt: "jwt-1", loginTag: readyEdge(a)!.loginTag });
+      expect(routed("revoke")).toHaveLength(0);
+    } finally {
+      csrg.stop(true);
+    }
+  }, 20_000);
 
   test("a session that ends after switching logins revokes its token with the key that minted it", async () => {
     minted = 0;
