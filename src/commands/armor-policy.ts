@@ -141,7 +141,7 @@ function condition(c: Statement["conditions"][number], effect: Statement["effect
   const list = Array.isArray(c.value) ? c.value.join(", ") : String(c.value);
   if (c.field === "bash.program" && (c.op === "in" || c.op === "eq")) {
     if (effect === "permit") return `every command it runs is ${list}, by name or path`;
-    return `it runs ${list} by name or path anywhere in the command, including through wrappers and nested shells, or runs a program that cannot be determined`;
+    return `it runs ${list} by name or path, or a program that cannot be read (best effort: common wrappers and nested shells are followed, not aliases, copies of a program or code that builds a command at runtime)`;
   }
   if (c.field === "bash.hasWriteRedirection" && c.op === "eq") return c.value ? "the command writes a file" : "the command writes no file";
   return `${c.field} ${c.op} ${JSON.stringify(c.value)}`;

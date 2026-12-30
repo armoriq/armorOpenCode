@@ -230,7 +230,7 @@ describe("confirm needs a click in the system dialog", () => {
     const file = fresh();
     dialogs.length = 0;
     const staged = await run(file, "add deny curl");
-    expect(staged).toContain("+ policy1: deny Bash when it runs curl by name or path anywhere in the command, including through wrappers and nested shells, or runs a program that cannot be determined");
+    expect(staged).toContain("+ policy1: deny Bash when it runs curl by name or path, or a program that cannot be read (best effort: common wrappers and nested shells are followed, not aliases, copies of a program or code that builds a command at runtime)");
     await run(file, `confirm ${stagedId(staged)}`);
     expect(dialogs[0]).toContain("it runs curl by name or path");
     expect(evaluate(file, "bash", { command: "/usr/bin/curl http://x" })).toBe("forbid");
