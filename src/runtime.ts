@@ -24,6 +24,7 @@ import type { AuditStatus, Decision, Log, Login, Mode, Pump, SessionID, StepToke
 
 export const ARMORIQ_DIR = process.env.ARMORIQ_HOME ?? path.join(homedir(), ".armoriq");
 export const DATA_DIR = path.join(ARMORIQ_DIR, "armoropencode");
+export const POLICY_FILE = path.join(DATA_DIR, "policy.json");
 
 export class GuardDenied extends Error {
   constructor(readonly decision: Exclude<Decision, { kind: "allow" }>) {
@@ -96,7 +97,7 @@ export class Runtime {
       onRecovered: () => this.audit.retryNow(),
     });
     const report = this.posture.report;
-    this.policy = createPolicySource(path.join(DATA_DIR, "policy.json"), log);
+    this.policy = createPolicySource(POLICY_FILE, log);
     this.org = createOrgMode(path.join(DATA_DIR, "org-mode.json"), log, undefined, (reason, refused) => {
       if (this.login()?.apiKey === refused.apiKey) this.credentials.markSignedOut(reason);
     });

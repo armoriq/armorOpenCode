@@ -1,0 +1,31 @@
+import { readFileSync } from "node:fs";
+import { allowAllPolicy, fakeRuntime } from "../support/intent-harness.ts";
+import type { SessionID } from "../../src/types.ts";
+
+const { hostFor } = await import("../../src/host.ts");
+const { POLICY_FILE } = await import("../../src/runtime.ts");
+const rt = await fakeRuntime(null, allowAllPolicy());
+Object.assign(rt, { userMessage() {} });
+const host = hostFor(rt, rt.log);
+const s = "s" as SessionID;
+const read = () => readFileSync(POLICY_FILE, "utf8");
+const stagedId = (reply: string) => /Staged (pol_[0-9a-f]{8})/.exec(reply)![1]!;
+const prompt = (text: string) => host.userPrompt({ sessionId: s, messageId: "m", text });
+
+const out: Record<string, unknown> = { policyFile: POLICY_FILE };
+out.firstConfirm = host.armorCommand(s, `policy confirm ${stagedId(host.armorCommand(s, "policy add deny bash"))}`);
+const denyOnly = read();
+const removal = stagedId(host.armorCommand(s, "policy remove policy1"));
+prompt(`/armor policy confirm ${removal}`);
+prompt("/armor policy cancel");
+prompt("/armor policy add hold edit");
+prompt(`/armor policy cancel ${removal}`);
+out.unchangedAfterPrompts = read() === denyOnly;
+out.secondConfirm = host.armorCommand(s, `policy confirm ${removal}`);
+out.removed = read() !== denyOnly && !read().includes('"bash"');
+const late = stagedId(host.armorCommand(s, "policy add deny bash"));
+const beforeLate = read();
+prompt(`/armor policy confirm ${late}`);
+out.lateUnchanged = read() === beforeLate;
+out.lateStillPending = host.armorCommand(s, "policy cancel");
+console.log(JSON.stringify(out));
