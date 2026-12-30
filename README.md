@@ -54,6 +54,10 @@ Signed in, the plugin follows the mode your workspace picks under **Tool calls i
 
 In Quiet and Show in chat no intent plan is asked for, no approval request is filed and an unreachable backend blocks nothing. Your local and workspace policies still run on every call, which is how the Monitor page knows what Block would have done. `ARMORIQ_ORG_MODE=enforce` makes one machine block whatever the workspace says.
 
+### Local policy from the chat
+
+`/armor policy list` shows the local policy in `~/.armoriq/armoropencode/policy.json`, and `/armor policy view` prints it as JSON. `add allow|deny|hold <tool>`, `remove <rule id>`, `reset`, `default allow|deny|hold` and `template all-allow|lockdown|strict-read-only|balanced` only stage a change and print its id. Nothing is written until you run `/armor policy confirm <id>`; `/armor policy cancel` discards it, and a staged change expires after 30 minutes. `/armor` is answered by the plugin without a model turn and its replies never reach the model, and the guard blocks the model's own file and shell access to `~/.armoriq`. Signed in, the stricter of the local policy and the workspace policy applies, so a local deny blocks a tool the workspace allows.
+
 ### Updates
 
 The plugin updates itself, so a new release reaches every install without re-running the installer. Once a day, when OpenCode loads it, the plugin asks the repository it was installed from (the checkout's `origin`) what it should be running, using `git ls-remote`, the same lookup the installer uses:

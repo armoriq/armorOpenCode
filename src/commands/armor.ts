@@ -1,25 +1,32 @@
 import { loginCommand } from "../reach/login.ts";
-import type { Runtime } from "../runtime.ts";
+import { POLICY_FILE, type Runtime } from "../runtime.ts";
 import { orgModeForced } from "../state/org-mode.ts";
 import { policyRead } from "../tools/intent.ts";
 import type { BundleState } from "../state/policy-bundle.ts";
 import type { SessionID } from "../types.ts";
+import { parsePolicyVerb, POLICY_USAGE, runPolicyVerb } from "./armor-policy.ts";
 
 export const ARMOR_COMMAND = "armor";
 
-const USAGE = ["ArmorIQ commands:", "  /armor status   mode, plan, token expiry, policy hash", "  /armor policy   active policy summary"].join("\n");
+const USAGE = [
+  "ArmorIQ commands:",
+  "  /armor status                      mode, plan, token expiry, policy hash",
+  "  /armor policy [tool]               active policy summary",
+  ...POLICY_USAGE,
+].join("\n");
 
 // Returns the reply for an /armor command, or null when the text is not one.
 export function handleArmorCommand(text: string, sessionId: string, rt: Runtime): string | null {
   const trimmed = text.trim();
   if (!/^\/armor(?:\s|$)/i.test(trimmed)) return null;
-  const [sub = "status", arg, ...extra] = trimmed.slice("/armor".length).split(/\s+/).filter(Boolean);
+  const [sub = "status", ...args] = trimmed.slice("/armor".length).split(/\s+/).filter(Boolean);
   const id = sessionId as SessionID;
-  if (extra.length > 0) return USAGE;
   const command = sub.toLowerCase();
-  if (command === "status") return status(rt, id);
-  if (command === "policy") return policyRead(rt, id, arg);
-  return USAGE;
+  if (command === "status" && args.length === 0) return status(rt, id);
+  if (command !== "policy") return USAGE;
+  const verb = parsePolicyVerb(args);
+  if (verb) return runPolicyVerb(verb, POLICY_FILE);
+  return args.length > 1 ? USAGE : policyRead(rt, id, args[0]);
 }
 
 function status(rt: Runtime, id: SessionID): string {
