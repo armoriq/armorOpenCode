@@ -2,7 +2,7 @@ import type { CompiledPolicy, Decision, DecidingPolicy, Session, ToolCall } from
 import { checkBuiltin, type BuiltinContext } from "./builtin-rules.ts";
 import { checkCall, READ_ONLY_TOOLS } from "./intent.ts";
 import { compilePolicy, DEFAULT_POLICY_SOURCE } from "./policy.ts";
-import type { V2Outcome } from "./policy-v2.ts";
+import type { V2Outcome } from "./v2-decision.ts";
 
 export type DecideInput = {
   policy: CompiledPolicy;

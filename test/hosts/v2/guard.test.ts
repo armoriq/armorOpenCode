@@ -258,7 +258,7 @@ describe("a workspace (v2) policy through Runtime.before", () => {
   test("the plugin's own tools still run under a bundle that cannot be evaluated", async () => {
     const { rt, host } = await realRuntime(login, policy(false));
     const broken = entry("Broken", "org", "active", { bash: "block" });
-    rt.setBundle(agentWith([{ ...broken, document: { ...broken.document, statements: null } as never }]));
+    rt.setBundle(agentWith([{ ...broken, document: { ...(broken.document as object), statements: null } as never }]));
     expect(await outcome(() => host.toolBefore({ sessionId: sid("s1"), callId: "c1", tool: "policy_read", args: {} }))).toBe("allow");
     expect(await outcome(() => host.toolBefore({ sessionId: sid("s1"), callId: "c2", tool: "bash", args: { command: "ls" } }))).toContain("[policy_v2_block]");
   });

@@ -1,118 +1,170 @@
-import { authHeaders, type CallResult } from "../io/backend-audit.ts";
-import type { BundleAgent } from "../core/policy-v2.ts";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { BundleAgent } from "../core/v2-decision.ts";
 import { BUNDLE_AGENT } from "../io/backend-health.ts";
+import { plugin, readyEdge } from "../io/edge.ts";
 import type { Log, Login } from "../types.ts";
 
 export { BUNDLE_AGENT };
-export const REVALIDATE_MS = 60_000;
-const FETCH_TIMEOUT_MS = 3_000;
+export const REVALIDATE_MS = 30_000;
+const HOOK_WAIT_MS = 2_500;
 
-export type BundleState =
-  | { status: "unavailable" }
-  | { status: "current"; agent: BundleAgent | undefined; checkedAt: number }
-  // The backend has not confirmed the bundle within REVALIDATE_MS, so the last one is kept.
-  | { status: "stale"; agent: BundleAgent | undefined; checkedAt: number };
+export type BundleView =
+  | { status: "missing"; writesBlocked: boolean }
+  | { status: "cached"; agent: BundleAgent | undefined; ageMs: number; writesBlocked: boolean };
 
 export interface PolicyBundle {
-  // Revalidates when the last answer is older than maxAgeMs. Concurrent callers share one request.
-  // A timer also revalidates every REVALIDATE_MS, so a console edit lands within that window.
-  refresh(login: Login, maxAgeMs?: number): Promise<void>;
-  state(login: Login): BundleState;
+  current(login: Login): Promise<BundleView>;
+  view(login: Login): BundleView;
   stop(): void;
 }
 
-type Cached = { key: string; etag: string; agent: BundleAgent | undefined; hash: string; confirmedAt: number };
+type Store = ReturnType<ReturnType<typeof plugin>["bundleStore"]>;
+type Read = ReturnType<Store["read"]>;
 
-// GET /policy/bundles/current with ETag revalidation, the same contract as the SDK's PolicyBundleCache.
-// Written here because the SDK's cache reports failures on console.warn, which lands in the host's terminal.
 export function createPolicyBundle(deps: {
   log: Log;
   login: () => Login | null;
+  dataDir: string;
   enabled?: boolean;
-  fetch?: typeof fetch;
-  now?: () => number;
+  report?: (outcome: unknown) => void;
   intervalMs?: number;
-  report?: (result: CallResult<unknown>) => void;
+  clock?: () => number;
 }): PolicyBundle {
-  const now = deps.now ?? Date.now;
-  const doFetch = deps.fetch ?? fetch;
-  let cached: Cached | null = null;
-  // Set after every attempt, failed ones included, so an unreachable backend is not retried on every call.
-  let tried: { key: string; at: number } | null = null;
-  let inflight: { key: string; done: Promise<void> } | null = null;
+  const stores = new Map<string, Store>();
+  const inflight = new Map<string, Promise<void>>();
   let failing = false;
+  const unpublished = new Map<string, number>();
+  let unreadable = false;
+  const now = deps.clock ?? Date.now;
 
-  const keyOf = (login: Login) => `${login.backend} ${login.orgId} ${login.apiKey.slice(-8)}`;
+  const noBundleFile = (key: string) => join(deps.dataDir, "bundles-unpublished", key, `${encodeURIComponent(BUNDLE_AGENT)}.json`);
 
-  async function load(login: Login, key: string): Promise<void> {
-    const prior = cached?.key === key ? cached : null;
-    const url = new URL(`${login.backend}/policy/bundles/current`);
-    url.searchParams.set("agent", BUNDLE_AGENT);
-    const headers: Record<string, string> = { ...authHeaders(login.apiKey) };
-    if (prior?.etag) headers["If-None-Match"] = prior.etag;
-    let refused: CallResult<unknown> | null = null;
+  function noBundleAt(key: string): number | null {
+    const remembered = unpublished.get(key);
+    if (remembered !== undefined) return remembered;
     try {
-      const res = await doFetch(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-      if (res.status === 304 && prior) {
-        await res.body?.cancel();
-        prior.confirmedAt = now();
-      } else if (res.status === 403 || res.status === 404) {
-        await res.body?.cancel();
-        if (prior?.hash !== "none") deps.log.info("policy v2 bundle loaded", { agent: BUNDLE_AGENT, policies: "none" });
-        cached = { key, etag: "", agent: undefined, hash: "none", confirmedAt: now() };
-      } else if (res.status === 200) {
-        const body = (await res.json()) as { agents?: BundleAgent[] };
-        const agent = body.agents?.find((a) => a.agentId === BUNDLE_AGENT || a.name === BUNDLE_AGENT);
-        const etag = res.headers.get("etag") ?? "";
-        const hash = describe(agent);
-        if (hash !== prior?.hash) deps.log.info("policy v2 bundle loaded", { agent: BUNDLE_AGENT, policies: hash });
-        cached = { key, etag, agent, hash, confirmedAt: now() };
-      } else {
-        await res.body?.cancel();
-        const reason = `policy bundle answered ${res.status}`;
-        refused = { ok: false, retryable: res.status >= 500, status: res.status, unreachable: res.status >= 500, reason };
-        throw new Error(reason);
-      }
-      deps.report?.({ ok: true, value: undefined });
-      if (failing) deps.log.info("policy v2 bundle reachable again");
-      failing = false;
-    } catch (error) {
-      deps.report?.(refused ?? { ok: false, retryable: true, unreachable: true, reason: String(error) });
-      if (!failing) deps.log.warn("policy v2 bundle fetch failed; keeping the last bundle", { error: String(error) });
-      failing = true;
-    } finally {
-      tried = { key, at: now() };
+      const at = (JSON.parse(readFileSync(noBundleFile(key), "utf8")) as { at?: unknown }).at;
+      return typeof at === "number" ? at : null;
+    } catch {
+      return null;
     }
   }
 
-  function refresh(login: Login, maxAgeMs = 0): Promise<void> {
-    const key = keyOf(login);
-    if (tried?.key === key && now() - tried.at < maxAgeMs) return Promise.resolve();
-    if (inflight?.key === key) return inflight.done;
-    const mine = { key, done: load(login, key).finally(() => { if (inflight === mine) inflight = null; }) };
-    inflight = mine;
-    return mine.done;
+  function rememberNoBundle(key: string): void {
+    const file = noBundleFile(key);
+    const at = now();
+    try {
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.${process.pid}.${at}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ status: 404, at }), { mode: 0o600 });
+      renameSync(tmp, file);
+      unpublished.delete(key);
+    } catch (error) {
+      unpublished.set(key, at);
+      deps.log.warn("could not record on disk that the workspace has no policy v2 bundle", { error: String(error) });
+    }
+  }
+
+  function forgetNoBundle(key: string): void {
+    unpublished.delete(key);
+    try {
+      rmSync(noBundleFile(key), { force: true });
+    } catch (error) {
+      deps.log.warn("could not clear the recorded missing policy v2 bundle", { error: String(error) });
+    }
+  }
+
+  function storeFor(login: Login): Store | null {
+    const edge = readyEdge(login);
+    if (!edge) return null;
+    let store = stores.get(edge.loginTag);
+    if (!store) {
+      store = plugin().bundleStore(edge, deps.dataDir, deps.clock);
+      stores.set(edge.loginTag, store);
+    }
+    return store;
+  }
+
+  function revalidate(login: Login, store: Store, budget: "hook" | "background"): Promise<void> {
+    const key = readyEdge(login)!.loginTag;
+    const running = inflight.get(key);
+    if (running) return running;
+    const done = store
+      .revalidate(BUNDLE_AGENT, budget)
+      .then(
+        () => {
+          forgetNoBundle(key);
+          deps.report?.({ status: 200 });
+          if (failing) deps.log.info("policy v2 bundle reachable again");
+          failing = false;
+        },
+        (error) => {
+          if (noBundle(error)) {
+            if (noBundleAt(key) === null) deps.log.info("policy v2 bundle loaded", { agent: BUNDLE_AGENT, policies: "none", status: 404 });
+            rememberNoBundle(key);
+            deps.report?.({ status: 200 });
+            failing = false;
+            return;
+          }
+          deps.report?.(error);
+          if (!failing) deps.log.warn("policy v2 bundle fetch failed; keeping the last bundle", { error: String(error) });
+          failing = true;
+        },
+      )
+      .finally(() => inflight.delete(key));
+    inflight.set(key, done);
+    return done;
+  }
+
+  function readOf(login: Login, store: Store): Read | null {
+    let read: Read;
+    try {
+      read = store.read(BUNDLE_AGENT);
+      unreadable = false;
+    } catch (error) {
+      if (!unreadable) deps.log.warn("the policy v2 bundle on disk cannot be read; non-read calls are blocked until a readable one arrives", { error: String(error) });
+      unreadable = true;
+      return null;
+    }
+    const at = noBundleAt(readyEdge(login)!.loginTag);
+    if (at === null || (read.status === "cached" && read.ageMs < now() - at)) return read;
+    const failedAt = read.lastFailureAt;
+    return { status: "cached", ageMs: now() - at, lastContactFailed: failedAt !== null && failedAt > at, lastFailureAt: failedAt, bundle: { orgId: "", agents: [] }, agent: undefined };
+  }
+
+  function viewOf(login: Login): BundleView {
+    const store = storeFor(login);
+    const read = store && readOf(login, store);
+    if (!store || !read) return { status: "missing", writesBlocked: false };
+    if (read.status === "missing") return { status: "missing", writesBlocked: store.writesBlocked(read) };
+    return { status: "cached", agent: read.agent, ageMs: read.ageMs, writesBlocked: store.writesBlocked(read) };
   }
 
   const timer = setInterval(() => {
     const login = deps.login();
-    if (login && deps.enabled !== false) void refresh(login);
+    const store = login && deps.enabled !== false ? storeFor(login) : null;
+    if (login && store) void revalidate(login, store, "background");
   }, deps.intervalMs ?? REVALIDATE_MS);
   timer.unref?.();
 
   return {
-    refresh,
-    state(login) {
-      if (!cached || cached.key !== keyOf(login)) return { status: "unavailable" };
-      const status = now() - cached.confirmedAt < REVALIDATE_MS * 2 ? "current" : "stale";
-      return { status, agent: cached.agent, checkedAt: cached.confirmedAt };
+    async current(login) {
+      const store = storeFor(login);
+      const read = store && readOf(login, store);
+      if (store && read && store.shouldFetchInHook(read)) await atMost(revalidate(login, store, "hook"), HOOK_WAIT_MS);
+      return viewOf(login);
     },
+    view: viewOf,
     stop: () => clearInterval(timer),
   };
 }
 
-function describe(agent: BundleAgent | undefined): string {
-  if (!agent) return "none";
-  const entries = agent.policies ?? (agent.policy ? [{ ...agent.policy, targetType: "agent", status: "active" }] : []);
-  return entries.map((p) => `${p.targetType}:${p.status}:${p.name}:${p.policyHash ?? "?"}`).join(",") || "none";
+function noBundle(error: unknown): boolean {
+  return (error as { response?: { status?: unknown } } | null)?.response?.status === 404;
+}
+
+function atMost(done: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([done, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]).finally(() => clearTimeout(timer));
 }

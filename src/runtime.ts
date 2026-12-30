@@ -4,7 +4,7 @@ import { toAuditRow } from "./core/audit.ts";
 import type { BuiltinContext } from "./core/builtin-rules.ts";
 import { capabilityOf, type Capability } from "./core/capability.ts";
 import { decide } from "./core/decide.ts";
-import { evaluateV2, MCP_REVIEW_RULE, type V2Outcome } from "./core/policy-v2.ts";
+import { decideFromBundle, MCP_REVIEW_RULE, type V2Outcome } from "./core/v2-decision.ts";
 import { stepUsage, titleFromSession } from "./core/usage.ts";
 import { resolveHold } from "./io/backend-approval.ts";
 import { probeBackend } from "./io/backend-health.ts";
@@ -16,7 +16,7 @@ import { createTokenPump } from "./pumps/token.ts";
 import { createTracePump, type TracePump } from "./pumps/traces.ts";
 import { createUsagePump, type UsagePump } from "./pumps/usage.ts";
 import { createBackendPosture, type BackendPosture } from "./state/backend-posture.ts";
-import { createPolicyBundle, REVALIDATE_MS, type PolicyBundle } from "./state/policy-bundle.ts";
+import { createPolicyBundle, type BundleView, type PolicyBundle } from "./state/policy-bundle.ts";
 import { createOrgMode, orgModeForced, type OrgModeSource } from "./state/org-mode.ts";
 import { createPolicySource, type PolicySource } from "./state/policy-source.ts";
 import { createSessionStore, type SessionStore } from "./state/sessions.ts";
@@ -101,7 +101,7 @@ export class Runtime {
     this.org = createOrgMode(path.join(DATA_DIR, "org-mode.json"), log, undefined, (reason, refused) => {
       if (this.login()?.apiKey === refused.apiKey) this.credentials.markSignedOut(reason);
     });
-    this.bundle = createPolicyBundle({ log, login: () => this.login(), enabled: V2_ENABLED, report });
+    this.bundle = createPolicyBundle({ log, login: () => this.login(), dataDir: DATA_DIR, enabled: V2_ENABLED, report: (outcome) => report(legacyResult(outcome)) });
     this.sessions = createSessionStore(path.join(DATA_DIR, "sessions"), () => this.mode());
     const login = () => this.login();
     this.audit = createAuditPump({
@@ -147,11 +147,11 @@ export class Runtime {
     const login = this.login();
     // Workspace Monitor: every check runs and nothing is stopped, so no outage check and no approval request.
     const orgMonitor = login !== null && session.mode === "monitor";
-    if (login && V2_ENABLED) await this.refreshBundle(login);
+    const bundle = login && V2_ENABLED ? await this.bundle.current(login) : null;
     let decision: Decision;
     let v2: V2Outcome | null = null;
     try {
-      v2 = login && V2_ENABLED ? this.v2Outcome(login, call, now) : null;
+      v2 = login && bundle ? this.v2Outcome(login, bundle, call, now) : null;
       decision = decide({
         v2,
         policy: this.policy.current(),
@@ -171,8 +171,9 @@ export class Runtime {
         decision = { kind: "deny", code: "backend_unreachable", reason: UNREACHABLE_HINT, ruleId: null };
       }
     }
-    if (login && !orgMonitor && V2_ENABLED && decision.kind !== "deny" && capability !== "read" && !this.builtin.ownTools.has(call.tool) && this.bundle.state(login).status !== "current") {
-      decision = { kind: "deny", code: "policy_bundle_unavailable", reason: BUNDLE_HINT, ruleId: null };
+    if (bundle && !orgMonitor && decision.kind !== "deny" && capability !== "read" && !this.builtin.ownTools.has(call.tool)) {
+      if (bundle.writesBlocked) decision = { kind: "deny", code: "backend_unreachable", reason: UNREACHABLE_HINT, ruleId: null };
+      else if (bundle.status === "missing") decision = { kind: "deny", code: "policy_bundle_unavailable", reason: BUNDLE_HINT, ruleId: null };
     }
     if (login && !orgMonitor && decision.kind === "hold" && decision.approvable) decision = await this.resolveV2Hold(login, call, decision, v2?.enforced?.reviewTool);
     this.traces.record({ kind: "decision", call, decision, at: now });
@@ -222,15 +223,9 @@ export class Runtime {
     }
   }
 
-  private async refreshBundle(login: Login): Promise<void> {
-    if (this.bundle.state(login).status !== "current") await this.bundle.refresh(login, REVALIDATE_MS);
-    else void this.bundle.refresh(login, REVALIDATE_MS);
-  }
-
-  private v2Outcome(login: Login, call: ToolCall, now: number): V2Outcome | null {
-    const state = this.bundle.state(login);
-    if (state.status === "unavailable" || !state.agent) return null;
-    return evaluateV2(state.agent, { tool: call.tool, arguments: { ...call.args }, userEmail: login.email || undefined, workspace: call.workspace }, now);
+  private v2Outcome(login: Login, bundle: BundleView, call: ToolCall, now: number): V2Outcome | null {
+    if (bundle.status !== "cached" || !bundle.agent) return null;
+    return decideFromBundle(bundle.agent, { tool: call.tool, arguments: { ...call.args }, userEmail: login.email || undefined, workspace: call.workspace }, now);
   }
 
   after(callId: string, output: string): void {

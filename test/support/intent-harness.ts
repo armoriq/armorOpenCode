@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { BundleAgent } from "../../src/core/policy-v2.ts";
+import type { BundleAgent } from "../../src/core/v2-decision.ts";
 import type { Runtime } from "../../src/runtime.ts";
 import type { CompiledPolicy, Decision, Login, Plan, Session, ToolCall } from "../../src/types.ts";
 import { decide as realDecide } from "../../src/core/decide.ts";
@@ -102,6 +102,7 @@ export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()
   let current = login;
   let pol = policy;
   let bundleAgent: BundleAgent | undefined | null = undefined;
+  const bundleView = () => (bundleAgent === null ? { status: "missing", writesBlocked: false } : { status: "cached", agent: bundleAgent, ageMs: 0, writesBlocked: false });
   const mode = (): "enforce" | "monitor" => (current ? "enforce" : "monitor");
   const auditRows: unknown[] = [];
   const warnings: string[] = [];
@@ -111,8 +112,8 @@ export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()
     sessions: createSessionStore(mkdtempSync(path.join(tmpdir(), "aoc-sessions-")), mode),
     policy: { current: () => pol, stop() {} },
     bundle: {
-      state: () => (bundleAgent === null ? { status: "unavailable" } : { status: "current", agent: bundleAgent, checkedAt: Date.now() }),
-      refresh: async () => {},
+      current: async () => bundleView(),
+      view: () => bundleView(),
       stop() {},
     },
     audit: { enqueue: (row: unknown) => void auditRows.push(row) },
