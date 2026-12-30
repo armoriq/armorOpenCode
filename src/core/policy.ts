@@ -302,7 +302,7 @@ export function canonicalPolicyHash(ir: PolicyIr): string {
 
 type Fields = {
   call: ToolCall;
-  bash: { raw: string; programs: string[]; hasWriteRedirection: boolean } | null;
+  bash: { raw: string; programs: ShellCommand[]; hasWriteRedirection: boolean } | null;
   filePath: string | null;
   host: string | null;
 };
@@ -311,79 +311,376 @@ function str(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-const COMMAND_END = new Set([..."\n;|&()<>`"]);
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
-const PASS_THROUGH = new Set(["command", "exec", "nohup", "builtin", "time"]);
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "csh", "tcsh", "fish"]);
+const KEYWORDS = new Set(["!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac", "coproc"]);
 const MAX_WRAPPERS = 8;
+const MAX_DEPTH = 8;
+const MAX_NEST = 32;
+const REDIRECT = /<<<|<<-|<<|[<>&][<>&|]*/y;
 
-function firstCommandWords(text: string): string[] {
-  const words: string[] = [];
-  let word = "";
-  let started = false;
-  let quote: string | null = null;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i]!;
-    if (quote === "'") {
-      if (c === "'") quote = null;
-      else word += c;
-    } else if (quote === '"') {
-      if (c === '"') quote = null;
-      else if (c === "\\" && i + 1 < text.length) word += text[++i];
-      else word += c;
-    } else if (c === "'" || c === '"') {
-      quote = c;
-      started = true;
-    } else if (c === "\\" && i + 1 < text.length) {
-      word += text[++i];
-      started = true;
-    } else if (c === " " || c === "\t") {
-      if (started) words.push(word);
-      word = "";
-      started = false;
-    } else if (COMMAND_END.has(c)) break;
-    else {
-      word += c;
-      started = true;
-    }
+type Word = { text: string; known: boolean; quoted: boolean };
+type Simple = { words: Word[]; stdinUnknown: boolean; scripts: string[] };
+export type ShellCommand = { programs: string[]; known: boolean };
+type Spec = { value: string; optional?: string; long?: string[]; operands?: number };
+
+const ENV: Spec = { value: "aCLPSu", long: ["argv0", "chdir", "split-string", "unset"] };
+const WRAPPERS: Record<string, Spec> = {
+  command: { value: "" },
+  builtin: { value: "" },
+  nohup: { value: "" },
+  setsid: { value: "" },
+  busybox: { value: "" },
+  exec: { value: "a" },
+  time: { value: "fo", long: ["format", "output"] },
+  nice: { value: "n", long: ["adjustment"] },
+  ionice: { value: "cn", long: ["class", "classdata"] },
+  stdbuf: { value: "ioe", long: ["input", "output", "error"] },
+  timeout: { value: "ks", long: ["kill-after", "signal"], operands: 1 },
+  doas: { value: "uC" },
+  sudo: {
+    value: "aCcDgpRrTtUu",
+    optional: "h",
+    long: ["close-from", "login-class", "chdir", "group", "host", "prompt", "chroot", "role", "type", "command-timeout", "other-user", "user", "auth-type"],
+  },
+  xargs: { value: "adEIPLns", optional: "eil", long: ["arg-file", "delimiter", "max-args", "max-procs", "max-chars", "process-slot-var"] },
+};
+
+function closeQuote(t: string, i: number, level: number): number {
+  while (i < t.length && t[i] !== '"') {
+    if (t[i] === "\\") i += 2;
+    else if (t[i] === "$" && t[i + 1] === "(") i = closeGroup(t, i + 2, "(", ")", level + 1) + 1;
+    else if (t[i] === "`") i = closeTick(t, i + 1) + 1;
+    else i++;
   }
-  if (started) words.push(word);
-  return words;
+  return Math.min(i, t.length);
 }
 
-export function shellPrograms(command: string, depth = 0): string[] {
-  const words = firstCommandWords(command);
-  const out: string[] = [];
+function closeTick(t: string, i: number): number {
+  while (i < t.length && t[i] !== "`") i += t[i] === "\\" ? 2 : 1;
+  return Math.min(i, t.length);
+}
+
+function closeGroup(t: string, i: number, open: string, close: string, level = 0): number {
+  if (level > MAX_NEST) return t.length;
+  let depth = 0;
+  while (i < t.length) {
+    const c = t[i]!;
+    if (c === "\\") i += 2;
+    else if (c === "$" && t[i + 1] === "'") {
+      i += 2;
+      while (i < t.length && t[i] !== "'") i += t[i] === "\\" ? 2 : 1;
+      i++;
+    } else if (c === "'") {
+      const j = t.indexOf("'", i + 1);
+      i = j < 0 ? t.length : j + 1;
+    } else if (c === '"') i = closeQuote(t, i + 1, level + 1) + 1;
+    else if (c === "`") i = closeTick(t, i + 1) + 1;
+    else if (c === open) {
+      depth++;
+      i++;
+    } else if (c === close) {
+      if (depth === 0) return i;
+      depth--;
+      i++;
+    } else i++;
+  }
+  return t.length;
+}
+
+function lex(t: string): { commands: Simple[]; subs: string[] } {
+  const commands: Simple[] = [];
+  const subs: string[] = [];
+  const heredocs: { delim: string; quoted: boolean; strip: boolean; cmd: Simple }[] = [];
+  const fresh = () => ({ text: "", known: true, quoted: false, glob: false, bracket: false, brace: false, started: false });
+  let cmd: Simple = { words: [], stdinUnknown: false, scripts: [] };
+  let word = fresh();
+  let redir: "" | "in" | "out" | "here" | "doc" | "doc-" = "";
+
+  const endWord = () => {
+    if (!word.started) return;
+    const braces = word.brace && /\{[^}]*(,|\.\.)[^}]*\}/.test(word.text);
+    const w: Word = { text: word.text, known: word.known && !word.glob && !braces, quoted: word.quoted };
+    if (redir === "here") {
+      if (w.known) cmd.scripts.push(w.text);
+      else cmd.stdinUnknown = true;
+    } else if (redir === "in") cmd.stdinUnknown = true;
+    else if (redir === "doc" || redir === "doc-") heredocs.push({ delim: w.text, quoted: w.quoted, strip: redir === "doc-", cmd });
+    else if (redir !== "out") cmd.words.push(w);
+    redir = "";
+    word = fresh();
+  };
+  const endCommand = (piped: boolean) => {
+    endWord();
+    if (cmd.words.length) commands.push(cmd);
+    cmd = { words: [], stdinUnknown: piped, scripts: [] };
+  };
+  const nested = (i: number, open: string, close: string): number => {
+    const j = closeGroup(t, i, open, close);
+    const body = t.slice(i, j);
+    if (open === "(" || /\$\(|`/.test(body)) subs.push(body);
+    word.known = false;
+    word.started = true;
+    return j + 1;
+  };
+  const tick = (i: number): number => {
+    const j = closeTick(t, i + 1);
+    subs.push(t.slice(i + 1, j).replace(/\\([\\`$])/g, "$1"));
+    word.known = false;
+    word.started = true;
+    return j + 1;
+  };
+  const dollar = (i: number, quoted: boolean): number => {
+    const n = t[i + 1];
+    if (n === "(") return nested(i + 2, "(", ")");
+    if (n === "{") return nested(i + 2, "{", "}");
+    if (n === "'" && !quoted) {
+      let j = i + 2;
+      while (j < t.length && t[j] !== "'") j += t[j] === "\\" ? 2 : 1;
+      word.known = false;
+      word.started = true;
+      return j + 1;
+    }
+    if (n === '"' && !quoted) return i + 1;
+    if (n !== undefined && /[A-Za-z0-9_@*#?$!-]/.test(n)) word.known = false;
+    word.text += "$";
+    word.started = true;
+    return i + 1;
+  };
+  const double = (i: number): number => {
+    while (i < t.length && t[i] !== '"') {
+      const c = t[i]!;
+      if (c === "\\" && i + 1 < t.length) {
+        const n = t[i + 1]!;
+        if ('"\\$`'.includes(n)) word.text += n;
+        else if (n !== "\n") word.text += c + n;
+        i += 2;
+      } else if (c === "$") i = dollar(i, true);
+      else if (c === "`") i = tick(i);
+      else {
+        word.text += c;
+        i++;
+      }
+    }
+    return i + 1;
+  };
+  const readHeredocs = (i: number): number => {
+    for (const h of heredocs.splice(0)) {
+      const lines: string[] = [];
+      while (i < t.length) {
+        const e = t.indexOf("\n", i);
+        const end = e < 0 ? t.length : e;
+        const line = h.strip ? t.slice(i, end).replace(/^\t+/, "") : t.slice(i, end);
+        i = end + 1;
+        if (line === h.delim) break;
+        lines.push(line);
+      }
+      const body = lines.join("\n");
+      h.cmd.scripts.push(body);
+      if (h.quoted) continue;
+      for (let k = 0; k < body.length; k++) {
+        if (body[k] === "\\") k++;
+        else if (body[k] === "$" && body[k + 1] === "(") {
+          const j = closeGroup(body, k + 2, "(", ")");
+          subs.push(body.slice(k + 2, j));
+          k = j;
+        } else if (body[k] === "`") {
+          const j = closeTick(body, k + 1);
+          subs.push(body.slice(k + 1, j));
+          k = j;
+        }
+      }
+    }
+    return i;
+  };
+
   let i = 0;
-  while (i < words.length && depth + out.length < MAX_WRAPPERS) {
-    while (i < words.length && ASSIGNMENT.test(words[i]!)) i++;
-    if (i >= words.length) break;
-    const program = words[i++]!.slice(words[i - 1]!.lastIndexOf("/") + 1).toLowerCase();
-    out.push(program);
-    if (program === "env") {
-      for (; i < words.length; i++) {
-        const w = words[i]!;
-        if (w === "-S" || w === "--split-string") return [...out, ...shellPrograms(words[i + 1] ?? "", depth + out.length)];
-        if (w.startsWith("-S")) return [...out, ...shellPrograms(w.slice(2), depth + out.length)];
-        if (w === "-u" || w === "-C" || w === "--unset" || w === "--chdir") i++;
-        else if (w === "--") {
-          i++;
-          break;
-        } else if (!w.startsWith("-") && !ASSIGNMENT.test(w)) break;
+  while (i < t.length) {
+    const c = t[i]!;
+    if (c === "'") {
+      const j = t.indexOf("'", i + 1);
+      const end = j < 0 ? t.length : j;
+      word.text += t.slice(i + 1, end);
+      word.quoted = word.started = true;
+      i = end + 1;
+    } else if (c === '"') {
+      word.quoted = word.started = true;
+      i = double(i + 1);
+    } else if (c === "\\") {
+      if (t[i + 1] !== "\n") {
+        word.text += t[i + 1] ?? "";
+        word.quoted = word.started = true;
       }
-    } else if (PASS_THROUGH.has(program)) {
-      for (; i < words.length && words[i]!.startsWith("-"); i++) if (words[i] === "-a") i++;
-    } else if (SHELLS.has(program)) {
-      let script = false;
-      for (; i < words.length && /^[-+]/.test(words[i]!); i++) {
-        if (/^-[A-Za-z]*c[A-Za-z]*$/.test(words[i]!)) script = true;
-        else if (words[i] === "-o" || words[i] === "+o") i++;
+      i += 2;
+    } else if (c === "$") i = dollar(i, false);
+    else if (c === "`") i = tick(i);
+    else if (c === " " || c === "\t" || c === "\r") {
+      endWord();
+      i++;
+    } else if (c === "#" && !word.started) {
+      while (i < t.length && t[i] !== "\n") i++;
+    } else if (c === "\n") {
+      endCommand(false);
+      i = readHeredocs(i + 1);
+    } else if ((c === "<" || c === ">") && t[i + 1] === "(") i = nested(i + 2, "(", ")");
+    else if (c === "<" || c === ">" || (c === "&" && t[i + 1] === ">")) {
+      if (word.started && !word.quoted && /^(\d+|\{[A-Za-z_]\w*\})$/.test(word.text)) word = fresh();
+      else endWord();
+      REDIRECT.lastIndex = i;
+      const op = REDIRECT.exec(t)![0];
+      redir = op === "<<<" ? "here" : op === "<<-" ? "doc-" : op === "<<" ? "doc" : op[0] === "<" ? "in" : "out";
+      i += op.length;
+    } else if (c === ";" || c === "&" || c === "|" || c === "(" || c === ")") {
+      endCommand(c === "|" && t[i + 1] !== "|");
+      i += c !== "(" && c !== ")" && (t[i + 1] === c || (c === "|" && t[i + 1] === "&")) ? 2 : 1;
+    } else {
+      if (c === "*" || c === "?" || (c === "]" && word.bracket)) word.glob = true;
+      if (c === "[") word.bracket = true;
+      if (c === "{") word.brace = true;
+      word.text += c;
+      word.started = true;
+      i++;
+    }
+  }
+  endCommand(false);
+  return { commands, subs };
+}
+
+function options(words: Word[], i: number, spec: Spec, stop: (name: string, value: Word | undefined) => boolean = () => false): number {
+  while (i < words.length && words[i]!.known) {
+    const w = words[i]!.text;
+    if (w === "--") return i + 1;
+    if (w.startsWith("--")) {
+      const eq = w.indexOf("=");
+      const name = w.slice(2, eq < 0 ? undefined : eq);
+      let value: Word | undefined;
+      if (eq >= 0) value = { ...words[i]!, text: w.slice(eq + 1) };
+      else if (spec.long?.includes(name)) value = words[++i];
+      i++;
+      if (stop(name, value)) return i;
+      continue;
+    }
+    if (!/^-./.test(w)) return i;
+    const at = i++;
+    for (let k = 1; k < w.length; k++) {
+      const letter = w[k]!;
+      if (!spec.value.includes(letter) && !spec.optional?.includes(letter)) {
+        if (stop(letter, undefined)) return i;
+        continue;
       }
-      if (script && i < words.length) out.push(...shellPrograms(words[i]!, depth + out.length));
+      let value: Word | undefined;
+      if (k + 1 < w.length) value = { ...words[at]!, text: w.slice(k + 1) };
+      else if (spec.value.includes(letter)) value = words[i++];
+      if (stop(letter, value)) return i;
       break;
+    }
+  }
+  return i;
+}
+
+function prefixed(programs: string[], inner: ShellCommand[]): ShellCommand[] {
+  return inner.length ? inner.map((c) => ({ programs: [...programs, ...c.programs], known: c.known })) : [{ programs, known: true }];
+}
+
+function resolveShell(cmd: Simple, words: Word[], i: number, programs: string[], depth: number): ShellCommand[] {
+  const unknown = [{ programs, known: false }];
+  const scripts: string[] = [];
+  let command = false;
+  let stdin = false;
+  for (; i < words.length; i++) {
+    const w = words[i]!;
+    if (!w.known) return unknown;
+    const t = w.text;
+    if (t === "--" || t === "-") {
+      i++;
+      break;
+    }
+    const long = /^--(command|init-command)(=([\s\S]*))?$/.exec(t);
+    if (long) {
+      const value = long[2] ? w : words[++i];
+      if (!value?.known) return unknown;
+      scripts.push(long[2] ? long[3]! : value.text);
+    } else if (t.startsWith("--")) {
+      if (t === "--version" || t === "--help") return [{ programs, known: true }];
+      if (t === "--rcfile" || t === "--init-file" || t === "--emulate") i++;
+    } else if (/^[-+][A-Za-z]+$/.test(t)) {
+      for (const letter of t.slice(1)) {
+        if (letter === "c" && t[0] === "-") command = true;
+        else if (letter === "s" && t[0] === "-") stdin = true;
+        else if (letter === "o" || letter === "O") i++;
+      }
     } else break;
   }
-  return out;
+  if (command) {
+    const script = words[i];
+    if (script && !script.known) return unknown;
+    if (script) scripts.push(script.text);
+  } else if (!stdin && i < words.length) {
+    if (!words[i]!.known) return unknown;
+  } else {
+    scripts.push(...cmd.scripts);
+    if (cmd.stdinUnknown) return [...scripts.flatMap((s) => prefixed(programs, parse(s, depth + 1))), ...unknown];
+  }
+  if (!scripts.length) return [{ programs, known: true }];
+  return scripts.flatMap((s) => prefixed(programs, parse(s, depth + 1)));
+}
+
+function resolve(cmd: Simple, depth: number): ShellCommand[] {
+  let words = cmd.words;
+  const programs: string[] = [];
+  let i = 0;
+  for (;;) {
+    while (i < words.length && (ASSIGNMENT.test(words[i]!.text) || (words[i]!.known && !words[i]!.quoted && KEYWORDS.has(words[i]!.text)))) i++;
+    if (i >= words.length) return programs.length ? [{ programs, known: true }] : [];
+    const word = words[i++]!;
+    if (!word.known || programs.length >= MAX_WRAPPERS) return [{ programs, known: false }];
+    const program = word.text.slice(word.text.lastIndexOf("/") + 1).toLowerCase();
+    programs.push(program);
+    if (program === "env") {
+      for (;;) {
+        let split: Word | undefined;
+        i = options(words, i, ENV, (name, value) => {
+          if (name !== "S" && name !== "split-string") return false;
+          split = value ?? { text: "", known: true, quoted: false };
+          return true;
+        });
+        const s = split as Word | undefined;
+        if (s) {
+          if (!s.known) return [{ programs, known: false }];
+          words = [...words.slice(0, i), ...(lex(s.text).commands[0]?.words ?? []), ...words.slice(i)];
+        } else if (words[i]?.text === "-") i++;
+        else break;
+      }
+    } else if (program === "eval") {
+      const rest = words.slice(i);
+      if (rest.some((w) => !w.known)) return [{ programs, known: false }];
+      return prefixed(programs, parse(rest.map((w) => w.text).join(" "), depth + 1));
+    } else if (program === "find") {
+      const out: ShellCommand[] = [{ programs, known: true }];
+      for (let k = i; k < words.length; k++) {
+        if (!/^-(exec|execdir|ok|okdir)$/.test(words[k]!.text)) continue;
+        let e = k + 1;
+        while (e < words.length && words[e]!.text !== ";" && words[e]!.text !== "+") e++;
+        out.push(...prefixed(programs, resolve({ words: words.slice(k + 1, e), stdinUnknown: false, scripts: [] }, depth + 1)));
+        k = e;
+      }
+      return out;
+    } else if (SHELLS.has(program)) return resolveShell(cmd, words, i, programs, depth);
+    else if (Object.hasOwn(WRAPPERS, program)) {
+      const spec = WRAPPERS[program]!;
+      i = options(words, i, spec) + (spec.operands ?? 0);
+    } else return [{ programs, known: true }];
+  }
+}
+
+function parse(text: string, depth: number): ShellCommand[] {
+  if (depth > MAX_DEPTH) return [{ programs: [], known: false }];
+  const { commands, subs } = lex(text);
+  return [...commands.flatMap((c) => resolve(c, depth)), ...subs.flatMap((s) => parse(s, depth + 1))];
+}
+
+export function shellCommands(command: string): ShellCommand[] {
+  return parse(command, 0);
 }
 
 function bashFields(f: Fields): NonNullable<Fields["bash"]> {
@@ -391,7 +688,7 @@ function bashFields(f: Fields): NonNullable<Fields["bash"]> {
   const raw = str(f.call.args.command).trim();
   f.bash = {
     raw,
-    programs: shellPrograms(raw),
+    programs: shellCommands(raw),
     hasWriteRedirection: /(^|[^<])>{1,2}|\btee\b|\bsed\s+-i\b|\btruncate\b|\bdd\b/.test(raw),
   };
   return f.bash;
@@ -480,7 +777,6 @@ function testPredicate(op: string, value: Json, where: string): ((actual: unknow
 function multiValued(field: string): ((f: Fields) => string[]) | null {
   if (field === "tool.name") return (f) => toolNameCandidates(f.call.tool);
   if (field === "mcp.server") return (f) => mcpServerCandidates(f.call.tool);
-  if (field === "bash.program") return (f) => bashFields(f).programs;
   return null;
 }
 
@@ -494,17 +790,30 @@ function expectedNames(field: string, value: Json): Json {
   return widen(value);
 }
 
-function compileCondition(condition: Condition, where: string): Predicate | string {
+function compileProgramCondition(op: string, value: Json, where: string, restrictive: boolean): Predicate | string {
+  const lower = (v: Json) => (typeof v === "string" ? v.toLowerCase() : v);
+  const test = testPredicate(op, Array.isArray(value) ? value.map(lower) : lower(value), where);
+  if (typeof test === "string") return test;
+  const commands = (f: Fields) => bashFields(f).programs;
+  if (op === "within_workspace") return (f) => test(commands(f)[0]?.programs[0]);
+  const negated = op === "not_in" || op === "not_matches";
+  const holds = (c: ShellCommand) => c.programs.some(test) !== negated;
+  if (restrictive) return (f) => commands(f).some((c) => !c.known || holds(c));
+  return (f) => {
+    const list = commands(f);
+    return list.length > 0 && list.every((c) => c.known && holds(c));
+  };
+}
+
+function compileCondition(condition: Condition, where: string, restrictive: boolean): Predicate | string {
   const { field, op } = condition;
+  if (field === "bash.program") return compileProgramCondition(op, condition.value, where, restrictive);
   const negated = op === "not_in" || op === "not_matches";
   const many = multiValued(field);
   let value = condition.value;
-  if (field === "bash.program") {
-    const lower = (v: Json) => (typeof v === "string" ? v.toLowerCase() : v);
-    value = Array.isArray(value) ? value.map(lower) : lower(value);
-  } else if (many && (op === "eq" || op === "in" || op === "not_in")) {
+  if (many && (op === "eq" || op === "in" || op === "not_in")) {
     value = expectedNames(field, value);
-    if (op === "eq") return compileCondition({ field, op: "in", value }, where);
+    if (op === "eq") return compileCondition({ field, op: "in", value }, where, restrictive);
   }
   const test = testPredicate(op, value, where);
   if (typeof test === "string") return test;
@@ -639,7 +948,7 @@ export function compilePolicy(raw: unknown): CompileResult {
   for (const statement of ir.statements) {
     const conditions: Predicate[] = [];
     for (const [idx, condition] of statement.conditions.entries()) {
-      const compiled = compileCondition(condition, `statement ${statement.id} condition ${idx}`);
+      const compiled = compileCondition(condition, `statement ${statement.id} condition ${idx}`, statement.effect !== "permit");
       if (typeof compiled === "string") return { ok: false, error: compiled };
       conditions.push(compiled);
     }

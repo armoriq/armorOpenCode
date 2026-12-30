@@ -137,16 +137,19 @@ function withRules(ir: PolicyIr, decision: DefaultDecision, rules: RuleSpec[]): 
 
 const isCatchAll = (s: Statement) => s.action.type === "tool" && s.action.eq === "*" && s.conditions.length === 0;
 
-function condition(c: Statement["conditions"][number]): string {
+function condition(c: Statement["conditions"][number], effect: Statement["effect"]): string {
   const list = Array.isArray(c.value) ? c.value.join(", ") : String(c.value);
-  if (c.field === "bash.program" && (c.op === "in" || c.op === "eq")) return `the program is ${list}, by name or path, also run through env, command, exec, nohup or sh -c`;
+  if (c.field === "bash.program" && (c.op === "in" || c.op === "eq")) {
+    if (effect === "permit") return `every command it runs is ${list}, by name or path`;
+    return `it runs ${list} by name or path anywhere in the command, including through wrappers and nested shells, or runs a program that cannot be determined`;
+  }
   if (c.field === "bash.hasWriteRedirection" && c.op === "eq") return c.value ? "the command writes a file" : "the command writes no file";
   return `${c.field} ${c.op} ${JSON.stringify(c.value)}`;
 }
 
 function describe(s: Statement): string {
   const target = s.action.eq ?? (s.action.in ?? []).join(", ");
-  return `${s.id}: ${EFFECT_LABEL[s.effect]} ${s.action.type === "tool" ? "" : `${s.action.type} `}${target}${s.conditions.length ? ` when ${s.conditions.map(condition).join(" and ")}` : ""}`;
+  return `${s.id}: ${EFFECT_LABEL[s.effect]} ${s.action.type === "tool" ? "" : `${s.action.type} `}${target}${s.conditions.length ? ` when ${s.conditions.map((c) => condition(c, s.effect)).join(" and ")}` : ""}`;
 }
 
 function lines(ir: PolicyIr): string[] {
