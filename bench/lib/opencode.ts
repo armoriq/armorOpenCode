@@ -1,5 +1,5 @@
 // Runs real `opencode run` sessions in a throwaway HOME, XDG tree, ARMORIQ_HOME and project.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -29,6 +29,34 @@ export type SandboxOptions = {
 };
 
 export const fileUrl = (p: string) => pathToFileURL(path.resolve(p)).href;
+
+let pluginInstall: Promise<string | null> | undefined;
+
+async function installPlugin(env: Record<string, string>): Promise<string | null> {
+  const version = Bun.spawnSync([OPENCODE_BIN, "--version"], { env, stdout: "pipe", stderr: "ignore" }).stdout.toString().trim();
+  if (!/^\d+\.\d+\.\d+$/.test(version) || !Bun.which("npm")) return null;
+  const dir = path.join(tmpdir(), `aoc-opencode-plugin-${version}`);
+  if (existsSync(path.join(dir, "package-lock.json"))) return dir;
+  const staging = mkdtempSync(path.join(tmpdir(), "aoc-opencode-plugin-staging-"));
+  const npm = Bun.spawn(["npm", "install", "--prefix", staging, "--save-exact", "--no-audit", "--no-fund", "--ignore-scripts", `@opencode-ai/plugin@${version}`], { stdout: "ignore", stderr: "ignore" });
+  if ((await npm.exited) !== 0) {
+    rmSync(staging, { recursive: true, force: true });
+    return null;
+  }
+  try {
+    renameSync(staging, dir);
+  } catch {
+    rmSync(staging, { recursive: true, force: true });
+  }
+  return existsSync(path.join(dir, "package-lock.json")) ? dir : null;
+}
+
+function seedPlugin(source: string, target: string) {
+  if (existsSync(path.join(target, "node_modules"))) return;
+  mkdirSync(target, { recursive: true });
+  for (const file of ["package.json", "package-lock.json"]) copyFileSync(path.join(source, file), path.join(target, file));
+  symlinkSync(path.join(source, "node_modules"), path.join(target, "node_modules"), "dir");
+}
 
 export function createSandbox(opts: SandboxOptions): Sandbox {
   const root = mkdtempSync(path.join(tmpdir(), "aoc-harness-"));
@@ -84,6 +112,12 @@ export function createSandbox(opts: SandboxOptions): Sandbox {
     project,
     armoriqHome,
     async run(prompt, env = {}) {
+      pluginInstall ??= installPlugin(baseEnv);
+      const plugin = await pluginInstall;
+      if (plugin) {
+        seedPlugin(plugin, path.join(xdg("config"), "opencode"));
+        if (existsSync(path.join(project, ".opencode"))) seedPlugin(plugin, path.join(project, ".opencode"));
+      }
       const started = performance.now();
       const proc = Bun.spawn([OPENCODE_BIN, "run", ...(opts.runArgs ?? []), prompt], {
         cwd: project,
