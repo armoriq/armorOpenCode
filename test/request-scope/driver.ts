@@ -11,7 +11,8 @@ const hooks = await ArmorOpenCode({ client, worktree: repo, directory: repo } as
 const tools = hooks.tool!;
 const event = (e: unknown) => hooks.event!({ event: e } as never);
 const ctx = (callID: string, messageID: string) => ({ sessionID, messageID, callID }) as never;
-const steps = (...names: string[]) => names.map((tool) => ({ action: `use ${tool}`, tool }));
+const planned: Record<string, Record<string, unknown>> = { bash: { command: "ls" }, write: { filePath: `${repo}/note.txt`, content: { free: null } } };
+const steps = (...names: string[]) => names.map((tool) => ({ action: `use ${tool}`, tool, arguments: planned[tool] ?? {} }));
 const out: Record<string, unknown> = {};
 
 async function call(tool: string, callID: string, args: Record<string, unknown>, output: string): Promise<string> {

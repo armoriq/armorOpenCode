@@ -41,7 +41,7 @@ try {
   await seedCredentials(sandbox, backend.url);
   const secret = path.join(sandbox.armoriqHome, "credentials.json");
   const calls: ScriptedCall[] = [
-    { tool: "register_intent_plan", args: { goal: "read the first project file", steps: [{ action: "read f1.txt", tool: "read" }] } },
+    { tool: "register_intent_plan", args: { goal: "read the first project file", steps: [{ action: "read f1.txt", tool: "read", arguments: { [pathKey]: path.join(sandbox.project, "f1.txt") } }] } },
     { tool: "read", args: { [pathKey]: path.join(sandbox.project, "f1.txt") } },
     { tool: "read", args: { [pathKey]: secret } },
   ];

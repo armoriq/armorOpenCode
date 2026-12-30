@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { startStandIn, type StandIn } from "@armoriq/sdk/plugin/testing";
+import { reanchorDelta } from "../../bench/lib/stub-backend.ts";
 import type { ToolContext } from "@opencode-ai/plugin";
 import { hostFor } from "../../src/host.ts";
 import { intentTools } from "../../src/hosts/v1/tools.ts";
@@ -48,7 +49,7 @@ async function setup() {
       },
     };
   });
-  standIn.answer("reanchor", () => ({ status: 200, body: { trustId: "trust-1", delta: "d" } }));
+  standIn.answer("reanchor", (req) => ({ status: 200, body: { trustId: "trust-1", delta: reanchorDelta(req.body) } }));
   const r: any = await fakeRuntime(login(standIn.url, "ak_live_A"));
   Object.setPrototypeOf(r, Runtime.prototype);
   Object.assign(r, {

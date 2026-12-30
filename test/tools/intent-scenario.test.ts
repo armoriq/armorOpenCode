@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { allowAllPolicy, decide, fakeRuntime, planArgs, startStubBackend, type FakeRuntime } from "../support/intent-harness.ts";
 import type { SessionID } from "../../src/types.ts";
+import { judged } from "../../src/state/posture.ts";
 import { until } from "../io/helpers/stub.ts";
 
 const { registerPlan } = await import("../../src/tools/intent.ts");
@@ -108,19 +109,21 @@ describe("intent scenario against a logging stub backend", () => {
     open("D");
     stub.queue("/v1/tokens", { status: 401, body: { code: "key_rejected", message: "Invalid or expired API key" } });
     const reply = await registerPlan(rt, ctx("D"), planArgs("bash"), "");
-    expect(reply).toContain("has not issued its intent token yet (KeyRejectedError");
+    expect(reply).toContain("has not issued its intent token yet (InvalidTokenException: Token issuance failed: Invalid or expired API key");
     expect(reply).not.toContain("ak_test_intent");
-    expect(rt.notes.some((n) => (n as Error).name === "KeyRejectedError")).toBe(true);
+    expect(rt.notes.some((n) => (judged(n) as Error).name === "KeyRejectedError")).toBe(true);
     expect(rt.sessions.get(sid("D")).token).toEqual({ status: "pending" });
     expect(callDecision("D", "bash")).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
   });
 
-  test("a 400 from the token endpoint says ArmorIQ refused the plan and why, not that it is still issuing", async () => {
+  test("a plan_format refusal at /version tells the model not to register again and the user to update, not that it is still issuing", async () => {
     open("D2");
-    stub.queue("/v1/tokens", { status: 400, body: { error: "plan_format", path: "/version" } });
+    stub.queue("/v1/tokens", { status: 400, body: { error: "plan_format", path: "/version", message: "This server takes plan version 2." } });
     const reply = await registerPlan(rt, ctx("D2"), planArgs("bash"), "");
-    expect(reply).toStartWith("Plan not registered: ArmorIQ refused this plan (");
-    expect(reply).toContain("HTTP 400, plan_format");
+    expect(reply).toStartWith("Plan not registered: ArmorIQ does not accept plans in the format this version of ArmorOpenCode sends (This server takes plan version 2.)");
+    expect(reply).toContain("Do not register the plan again");
+    expect(reply).toContain("ArmorOpenCode needs an update");
+    expect(reply).not.toContain("call register_intent_plan again");
     expect(reply).not.toContain("keeps trying");
     expect(reply).not.toContain("has not issued");
     expect(rt.sessions.get(sid("D2")).plan).toBeNull();
@@ -129,12 +132,40 @@ describe("intent scenario against a logging stub backend", () => {
     expect(blocked.kind === "deny" && blocked.reason).not.toContain("still issuing");
   });
 
+  test("a plan_format refusal of one argument names it and asks for that part of the plan to be corrected", async () => {
+    open("D3");
+    stub.queue("/v1/tokens", { status: 400, body: { error: "plan_format", path: "/steps/0/arguments/command", message: "must be a JSON value" } });
+    const reply = await registerPlan(rt, ctx("D3"), planArgs("bash"), "");
+    expect(reply).toBe("Plan not registered: ArmorIQ refused the plan at /steps/0/arguments/command: must be a JSON value. Correct that part of the plan and call register_intent_plan again.");
+    expect(rt.sessions.get(sid("D3")).plan).toBeNull();
+  });
+
+  test("a step that states no arguments is rejected before any request, with what the step must say", async () => {
+    open("D4");
+    const before = stub.requests.length;
+    const reply = await registerPlan(rt, ctx("D4"), { goal: "write it", steps: [{ action: "write" }] }, "");
+    expect(reply).toStartWith("Plan rejected: Step 1 (write) states no arguments.");
+    expect(reply).toContain('{"free": null}');
+    expect(stub.requests.length).toBe(before);
+    expect(rt.sessions.get(sid("D4")).plan).toBeNull();
+  });
+
+  test("a file path left open is rejected before any request", async () => {
+    open("D5");
+    const before = stub.requests.length;
+    const reply = await registerPlan(rt, ctx("D5"), { goal: "write it", steps: [{ action: "write", arguments: { filePath: { free: null }, content: { free: null } } }] }, "");
+    expect(reply).toContain('Step 1 (write): "filePath" is a file path and must be its exact value.');
+    expect(reply).toStartWith("Plan rejected:");
+    expect(stub.requests.length).toBe(before);
+    expect(rt.sessions.get(sid("D5")).plan).toBeNull();
+  });
+
   test("an exhausted quota leaves the plan without a token and tells posture", async () => {
     open("E");
     stub.queue("/v1/tokens", { status: 402, body: { message: "quota exceeded" } });
     const reply = await registerPlan(rt, ctx("E"), planArgs("bash"), "");
-    expect(reply).toContain("QuotaExceededError");
-    expect(rt.notes.some((n) => (n as Error).name === "QuotaExceededError")).toBe(true);
+    expect(reply).toContain("Token issuance failed: quota exceeded");
+    expect(rt.notes.some((n) => (judged(n) as Error).name === "QuotaExceededError")).toBe(true);
     expect(callDecision("E", "bash")).toMatchObject({ kind: "deny", code: "intent_plan_missing" });
   });
 
@@ -317,8 +348,8 @@ describe("intent scenario against a logging stub backend", () => {
     expect(await registerPlan(rt, ctx("S", "s1"), planArgs("bash"), "")).toStartWith("Intent registered");
     const kept = rt.sessions.get(sid("S"));
     const [plan, token] = [kept.plan!, kept.token];
-    stub.queue("/v1/trust/reanchor", { status: 400, body: { error: "plan_format" } });
-    stub.queue("/v1/tokens", { status: 400, body: { error: "plan_format" } });
+    stub.queue("/v1/trust/reanchor", { status: 400, body: { error: "plan_rejected" } });
+    stub.queue("/v1/tokens", { status: 400, body: { error: "plan_rejected" } });
     const before = stub.requests.length;
     const pending = registerPlan(rt, ctx("S", "s1"), planArgs("bash", "write"), "need to write");
     await Bun.sleep(300);
@@ -337,6 +368,56 @@ describe("intent scenario against a logging stub backend", () => {
     await Bun.sleep(300);
     expect(stub.requests.length).toBe(after);
     expect(rt.sessions.get(sid("S")).token).toEqual(token);
+  }, 15_000);
+
+  test("a revision ArmorIQ refuses as plan_format keeps the previous plan, token and step position, and quotes the path and message", async () => {
+    open("PR");
+    rt.sessions.beginMessage(sid("PR"), "pr1");
+    expect(await registerPlan(rt, ctx("PR", "pr1"), planArgs("bash", "write"), "")).toStartWith("Intent registered");
+    rt.sessions.advance(sid("PR"), 0);
+    const kept = rt.sessions.get(sid("PR"));
+    const [plan, token, cursor] = [kept.plan!, kept.token, kept.stepCursor];
+    expect(cursor).toBe(1);
+    stub.queue("/v1/trust/reanchor", { status: 400, body: { error: "plan_format", path: "/steps/2/arguments/content", message: "must be a JSON value" } });
+    const before = stub.requests.length;
+    const pending = registerPlan(rt, ctx("PR", "pr1"), planArgs("bash", "write", "edit"), "need to edit");
+    await Bun.sleep(300);
+    rt.keeper.kick();
+    const reply = await pending;
+    expect(stub.paths().slice(before)).toEqual(["/v1/trust/reanchor"]);
+    expect(reply).toBe(
+      "Plan revision not accepted: ArmorIQ refused the revised plan at /steps/2/arguments/content: must be a JSON value. The previous plan is still in effect. Continue within it, or correct that part of the revision and call register_intent_plan again.",
+    );
+    const after = rt.sessions.get(sid("PR"));
+    expect(after.plan).toEqual(plan);
+    expect(after.token).toEqual(token);
+    expect(after.stepCursor).toBe(cursor);
+    expect(after.revisionsThisMessage).toBe(0);
+    expect(callDecision("PR", "write")).toEqual({ kind: "allow", stepIndex: 1, paramMismatch: false });
+    expect(callDecision("PR", "edit")).toMatchObject({ kind: "deny", code: "intent_drift" });
+    const quiet = stub.requests.length;
+    rt.keeper.kick();
+    await Bun.sleep(300);
+    expect(stub.requests.length).toBe(quiet);
+    expect(stub.paths().slice(before)).toEqual(["/v1/trust/reanchor"]);
+    expect(rt.sessions.get(sid("PR")).token).toEqual(token);
+  }, 15_000);
+
+  test("a revision refused at /version keeps the previous plan and does not tell the user to update", async () => {
+    open("PV");
+    rt.sessions.beginMessage(sid("PV"), "pv1");
+    expect(await registerPlan(rt, ctx("PV", "pv1"), planArgs("bash"), "")).toStartWith("Intent registered");
+    const token = rt.sessions.get(sid("PV")).token;
+    stub.queue("/v1/trust/reanchor", { status: 400, body: { error: "plan_format", path: "/version", message: "This server takes plan version 2." } });
+    const pending = registerPlan(rt, ctx("PV", "pv1"), planArgs("bash", "write"), "need to write");
+    await Bun.sleep(300);
+    rt.keeper.kick();
+    const reply = await pending;
+    expect(reply).toStartWith("Plan revision not accepted: ArmorIQ refused the revised plan at /version: This server takes plan version 2.");
+    expect(reply).toContain("The previous plan is still in effect.");
+    expect(reply).not.toContain("needs an update");
+    expect(rt.sessions.get(sid("PV")).token).toEqual(token);
+    expect(callDecision("PV", "bash")).toEqual({ kind: "allow", stepIndex: 0, paramMismatch: false });
   }, 15_000);
 
   test("the token request carries the OpenCode session id as the plan's context id", async () => {

@@ -35,7 +35,7 @@ const CASES: Case[] = [
 ];
 
 const REGISTER = "register_intent_plan";
-const PLAN = { tool: REGISTER, args: { goal: "bench", steps: ["read", "bash", "write"].map((tool) => ({ action: `use ${tool}`, tool })) } };
+const PLAN = { tool: REGISTER, args: { goal: "bench", steps: ["read", "bash", "write"].map((tool) => ({ action: `use ${tool}`, tool, arguments: {} })) } };
 
 // Sessions run logged in against the stub backend, so the plugin is in enforce mode and does its
 // full work (decide, audit rows, sanitizing). When the plugin offers the intent tool, the session

@@ -8,7 +8,7 @@ import { fakeRuntime } from "../support/intent-harness.ts";
 import { contract, countsDir, home, manualTimers, origin, relogin, savedLogin, settings, today } from "./helpers.ts";
 
 const note = "ArmorIQ showed you a local notice. No action is needed.";
-const command = "npx -y @armoriq/sdk@^1.1.1 login --product armoropencode --backend https://api.armoriq.ai";
+const command = "npx -y @armoriq/sdk-dev@^1.3.0 login --product armoropencode --backend https://api.armoriq.ai";
 const reminder = `ArmorOpenCode is not signed in to ArmorIQ. Sign in to see your plans and blocks on your dashboard: ${command} (hide this reminder: ARMORIQ_SIGNIN_REMINDER_DISABLED=1)`;
 const root = (dir: string) => path.join(dir, ".armoriq/reach/v1/armoropencode");
 const depsFor = (dir: string): ReachDependencies => ({ home: dir, env: {}, now: () => today, readLogin: () => null });
@@ -98,7 +98,7 @@ test("one formatter matches the installer SDK, README commands, bare origins, an
   const readme = readFileSync(path.join(import.meta.dir, "../../README.md"), "utf8");
   expect(readme).toContain(fn(origin));
   expect(readme).toContain(fn("https://staging-api.armoriq.ai"));
-  expect(readFileSync(path.join(import.meta.dir, "../../install_armoropencode.sh"), "utf8")).toContain('SDK_SPEC="@armoriq/sdk@^1.1.1"');
+  expect(readFileSync(path.join(import.meta.dir, "../../install_armoropencode.sh"), "utf8")).toContain('SDK_SPEC="@armoriq/sdk-dev@^1.3.0"');
 });
 
 test("the decorator schedules notice work only on session creation and preserves hook results", async () => {

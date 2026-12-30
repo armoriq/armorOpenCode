@@ -1,3 +1,5 @@
+import { createRequire } from "node:module";
+import type * as SdkModule from "@armoriq/sdk";
 import * as PluginModule from "@armoriq/sdk/plugin";
 import type { Login } from "../types.ts";
 import { CLIENT } from "./credentials.ts";
@@ -8,6 +10,16 @@ export type ReadyEdge = Extract<PluginEdge, { kind: "ready" }>;
 
 export function plugin(): Plugin {
   return PluginModule;
+}
+
+const require = createRequire(import.meta.url);
+
+export type SdkErrors = Pick<typeof SdkModule, "KeyRejectedError" | "QuotaExceededError" | "ClientOutdatedError">;
+let errors: SdkErrors | undefined;
+
+export function sdkErrors(): SdkErrors {
+  errors ??= require("@armoriq/sdk") as SdkErrors;
+  return errors;
 }
 
 const edges = new Map<string, PluginEdge>();

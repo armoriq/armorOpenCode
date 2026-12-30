@@ -16,6 +16,21 @@ const ARG_NAMES: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map([
 
 export const canonicalTool = (tool: string): string => TOOL_NAMES.get(tool) ?? tool;
 
+export function hostArgName(tool: string, name: string): string {
+  for (const [v2, v1] of ARG_NAMES.get(tool) ?? []) if (v1 === name) return v2;
+  return name;
+}
+
+export function quotedHostArg(tool: string, name: string): string {
+  const written = hostArgName(tool, name);
+  return written === name ? `"${name}"` : `"${written}" (${name})`;
+}
+
+const CALL_ARG = /the call's "([^"]+)" argument/g;
+
+export const hostArgsInDenial = (tool: string, message: string): string =>
+  message.replace(CALL_ARG, (_, name: string) => `the call's ${quotedHostArg(tool, name)} argument`);
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 // Returns the input itself when no argument is renamed, so freezing the checked args freezes what runs.

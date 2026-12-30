@@ -4,7 +4,7 @@ import { toAuditRow } from "./core/audit.ts";
 import type { BuiltinContext } from "./core/builtin-rules.ts";
 import { capabilityOf, type Capability } from "./core/capability.ts";
 import { decide } from "./core/decide.ts";
-import { decideFromBundle, MCP_REVIEW_RULE, type V2Outcome } from "./core/v2-decision.ts";
+import { decideFromBundle, MCP_REVIEW_RULE, planStepOf, type V2Outcome } from "./core/v2-decision.ts";
 import { stepUsage, titleFromSession } from "./core/usage.ts";
 import { createCredentials, savedLogins, type Credentials } from "./io/credentials.ts";
 import { plugin, readyEdge } from "./io/edge.ts";
@@ -19,7 +19,7 @@ import { createPolicySource, type PolicySource } from "./state/policy-source.ts"
 import { createPosture, type LoginPosture } from "./state/posture.ts";
 import { createSessionStore, type SessionStore } from "./state/sessions.ts";
 import { OWN_TOOL_NAMES } from "./tools/intent.ts";
-import type { HoldAnswer } from "@armoriq/sdk/plugin";
+import type { HoldAnswer, PlannedCall, Trigger } from "@armoriq/sdk/plugin";
 import type { AuditStatus, Decision, Log, Login, Mode, Session, SessionID, StepTokens, ToolCall } from "./types.ts";
 
 export const ARMORIQ_DIR = process.env.ARMORIQ_HOME ?? path.join(homedir(), ".armoriq");
@@ -71,10 +71,19 @@ const outdatedHint = (update?: string) =>
 
 const QUOTA_HINT = "the ArmorIQ organization has no active subscription or is over quota, so only read calls run.";
 
-const NO_TOKEN = {
-  too_large: "ArmorIQ cannot sign this session's plan because it is too large",
-  revoked: "this session's intent token was revoked",
-  no_plan: "this session has no intent plan to file the approval under",
+function noToken(answer: Extract<HoldAnswer, { kind: "no_token" }>): string {
+  if (answer.reason === "too_large") return "ArmorIQ cannot sign this session's plan because it is too large";
+  if (answer.reason === "revoked") return "this session's intent token was revoked";
+  if (answer.reason === "plan_refused") {
+    return `ArmorIQ refused this session's plan${answer.message ? ` (${answer.message}${answer.path ? ` at ${answer.path}` : ""})` : ""}`;
+  }
+  return "this session has no intent plan to file the approval under";
+}
+
+const UNPLANNED = {
+  argument_not_in_plan: "is not in that step",
+  argument_missing: "is planned but missing from the call",
+  argument_mismatch: "differs from the value the step planned",
 } as const;
 
 export const UNREACHABLE_HINT = "the ArmorIQ backend is unreachable, so only read calls run. Run `/armor status` to check it, then retry.";
@@ -94,6 +103,7 @@ export class Runtime {
   readonly shadowedTools = new Set<string>();
   private readonly pending = new Map<string, Pending>();
   private readonly messageModel = new Map<string, string>();
+  private readonly triggers = new Map<SessionID, Trigger>();
   // The workspace answer each new session asked for; calls that start before it is in wait for it.
   private readonly orgReady = new Map<SessionID, Promise<void>>();
   private readonly builtin: BuiltinContext;
@@ -115,7 +125,7 @@ export class Runtime {
     this.audit = createAuditPump({ dataDir: DATA_DIR, login, savedLogins, log, report: (login, outcome) => this.posture.note(login, outcome) });
     this.usage = createUsagePump({ dataDir: DATA_DIR, login, log, report: (login, outcome) => this.posture.note(login, outcome) });
     this.traces = createTracePump({ login, log });
-    this.keeper = createKeeper({ dataDir: DATA_DIR, sessions: this.sessions, login, posture: this.posture, log, savedLogins });
+    this.keeper = createKeeper({ dataDir: DATA_DIR, sessions: this.sessions, login, posture: this.posture, log, savedLogins, identify: (tool) => this.planStep(tool) });
     this.builtin = { armoriqDir: ARMORIQ_DIR, ownTools: new Set(OWN_TOOL_NAMES), shadowedTools: this.shadowedTools };
     for (const pump of [this.audit, this.usage, this.traces, this.keeper]) pump.start();
   }
@@ -209,14 +219,19 @@ export class Runtime {
 
   private async resolveV2Hold(login: Login, call: ToolCall, hold: Extract<Decision, { kind: "hold" }>, reviewTool?: { name: string; server: string }): Promise<Decision> {
     const { approvable, ...held } = hold;
-    if (hold.ruleId === MCP_REVIEW_RULE && !reviewTool) return { ...held, reason: `${hold.reason}; the MCP tool identity is ambiguous` };
+    const signed = this.sessions.root(call.sessionId).plan?.steps.find((s) => s.tool === call.tool)?.signedAs;
+    if (hold.ruleId === MCP_REVIEW_RULE && !reviewTool && !signed) return { ...held, reason: `${hold.reason}; the MCP tool identity is ambiguous` };
     const edge = readyEdge(login);
     if (!edge) return { ...held, reason: `${hold.reason}; ArmorIQ is not signed in, so no approval request can be filed` };
+    const step = signed ?? (reviewTool ? { mcp: reviewTool.server, tool: reviewTool.name } : this.planStep(call.tool));
+    const unplanned = this.unplanned(call, step);
+    if (unplanned) {
+      return { kind: "deny", code: "intent_drift", reason: `${hold.reason}, but the call's "${unplanned.argument}" argument ${UNPLANNED[unplanned.reason]} (step ${unplanned.step + 1} of the plan, ${unplanned.reason}). Call the tool as planned, or revise the plan with register_intent_plan to state it`, ruleId: hold.ruleId, ...(hold.policy ? { policy: hold.policy } : {}) };
+    }
     let answer: HoldAnswer;
     try {
       answer = await plugin().checkHeldCall(edge, this.keeper.storeFor(edge), this.sessions.root(call.sessionId).id, {
-        mcp: reviewTool?.server ?? AGENT_ID,
-        tool: reviewTool?.name ?? call.tool,
+        ...step,
         arguments: { ...call.args },
         ...(login.email ? { userEmail: login.email } : {}),
       });
@@ -241,8 +256,22 @@ export class Runtime {
         if (answer.reason === "pending" || answer.reason === "expired") {
           return { ...held, reason: `${hold.reason}; this plan's intent token is not ready yet. Retry the same call in a few seconds` };
         }
-        return { kind: "deny", code: "intent_plan_missing", reason: `${hold.reason}, but ${NO_TOKEN[answer.reason]}. Call register_intent_plan, then retry`, ruleId: hold.ruleId, ...policy };
+        return { kind: "deny", code: "intent_plan_missing", reason: `${hold.reason}, but ${noToken(answer)}. Call register_intent_plan, then retry`, ruleId: hold.ruleId, ...policy };
     }
+  }
+
+  private unplanned(call: ToolCall, step: { mcp: string; tool: string }): Extract<PlannedCall, { step: number; argument: string }> | null {
+    const plan = this.sessions.root(call.sessionId).plan;
+    const built = plan ? this.keeper.plan(plan) : null;
+    if (!built?.ok) return null;
+    const verdict = plugin().checkPlannedCall(built.plan, { ...step, arguments: { ...call.args } });
+    return !verdict.admitted && verdict.reason !== "tool_not_in_plan" ? verdict : null;
+  }
+
+  private planStep(tool: string): { mcp: string; tool: string } {
+    const login = this.login();
+    const bundle = login && V2_ENABLED ? this.bundle.view(login) : null;
+    return (bundle?.status === "cached" && planStepOf(bundle.agent, tool)) || { mcp: AGENT_ID, tool };
   }
 
   private v2Outcome(login: Login, bundle: BundleView, call: ToolCall, now: number): V2Outcome | null {
@@ -275,6 +304,12 @@ export class Runtime {
 
   userMessage(id: SessionID, messageId: string, text: string): void {
     this.ensureSession(id);
+    const session = this.sessions.get(id);
+    if (session.currentMessageId !== messageId) {
+      const trigger = plugin().messageTrigger({ userMessage: text, turn: session.turns ?? 0 });
+      if (trigger) this.triggers.set(id, trigger);
+      else this.triggers.delete(id);
+    }
     this.sessions.beginMessage(id, messageId);
     this.traces.record({ kind: "prompt", sessionId: id, text, at: Date.now() });
   }
@@ -302,8 +337,13 @@ export class Runtime {
     this.traces.kick();
   }
 
+  triggerFor(id: SessionID): Trigger | undefined {
+    return this.triggers.get(this.sessions.root(id).id);
+  }
+
   deleted(id: SessionID): void {
     this.keeper.ended(id);
+    this.triggers.delete(id);
     this.orgReady.delete(id);
     this.sessions.close(id);
     this.audit.kick();

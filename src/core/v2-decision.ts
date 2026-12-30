@@ -42,6 +42,12 @@ function identityOf(agent: BundleAgent, call: V2Call): Identity {
   return { tool: call.tool, owned };
 }
 
+export function planStepOf(agent: BundleAgent | undefined, tool: string): { mcp: string; tool: string } | null {
+  if (!agent) return null;
+  const { owned } = identityOf(agent, { tool, arguments: {} });
+  return owned.length === 1 && owned[0]!.server ? { mcp: owned[0]!.server, tool: owned[0]!.name } : null;
+}
+
 function candidateTools(tools: BundleTool[], identity: Identity, call: V2Call): BundleTool[] {
   if (identity.owned.length) return identity.owned;
   return tools.filter((tool) => !tool.server && (tool.name === call.tool || tool.qualifiedName === call.tool));

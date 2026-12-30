@@ -1,7 +1,7 @@
 import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { Mode, Plan, Session, SessionID, Token } from "../types.ts";
+import type { Mode, Plan, Session, SessionID, StepIdentity, Token } from "../types.ts";
 
 export interface SessionStore {
   has(id: SessionID): boolean;
@@ -33,6 +33,7 @@ type Snapshot = {
   stepCursor: number;
   revisionsThisMessage: number;
   currentMessageId: string | null;
+  turns?: number;
 };
 
 type SnapshotToken = { status: "active"; jwt: string; expiresAt: number; deniedTools: string[]; loginTag?: string } | { status: "pending" };
@@ -164,6 +165,7 @@ export function createSessionStore(dir: string, defaultMode: () => Mode): Sessio
       if (s.currentMessageId === messageId) return;
       s.currentMessageId = messageId;
       s.revisionsThisMessage = 0;
+      s.turns = (s.turns ?? 0) + 1;
       touch(id);
     },
 
@@ -214,6 +216,7 @@ function toSnapshot(s: Session): Snapshot {
     stepCursor: s.stepCursor,
     revisionsThisMessage: s.revisionsThisMessage,
     currentMessageId: s.currentMessageId,
+    ...(s.turns && { turns: s.turns }),
   };
 }
 
@@ -229,6 +232,7 @@ function fromSnapshot(snap: Snapshot): Omit<Session, "id" | "mode"> {
     stepCursor: snap.stepCursor,
     revisionsThisMessage: snap.revisionsThisMessage,
     currentMessageId: snap.currentMessageId,
+    ...(snap.turns && { turns: snap.turns }),
   };
 }
 
@@ -291,6 +295,7 @@ function parseSnapshot(raw: unknown): Snapshot | null {
     stepCursor: intOrZero(r.stepCursor),
     revisionsThisMessage: intOrZero(r.revisionsThisMessage),
     currentMessageId: stringOrNull(r.currentMessageId),
+    ...(intOrZero(r.turns) > 0 && { turns: intOrZero(r.turns) }),
   };
 }
 
@@ -305,10 +310,14 @@ function isPlan(p: unknown): p is Plan {
     typeof x.hash === "string" &&
     typeof x.goal === "string" &&
     Array.isArray(x.steps) &&
-    x.steps.every((s) => s && typeof s.tool === "string" && typeof s.action === "string") &&
+    x.steps.every((s) => s && typeof s.tool === "string" && typeof s.action === "string" && (s.signedAs === undefined || isIdentity(s.signedAs))) &&
     Number.isInteger(x.revision) &&
     typeof x.registeredInMessage === "string"
   );
+}
+
+function isIdentity(i: unknown): boolean {
+  return Boolean(i) && typeof (i as StepIdentity).mcp === "string" && typeof (i as StepIdentity).tool === "string";
 }
 
 function isSnapshotToken(t: unknown): t is SnapshotToken {

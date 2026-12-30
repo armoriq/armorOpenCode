@@ -1,5 +1,5 @@
 import type { Posture as SdkPosture } from "@armoriq/sdk/plugin";
-import { plugin, readyEdge } from "../io/edge.ts";
+import { plugin, readyEdge, sdkErrors } from "../io/edge.ts";
 import type { Log, Login } from "../types.ts";
 import { statSync } from "node:fs";
 import { join } from "node:path";
@@ -11,7 +11,17 @@ export interface LoginPosture {
   note(login: Login | null, outcome: unknown): void;
 }
 
-const NOT_REFUSALS: ReadonlySet<number> = new Set([401, 403, 408, 429]);
+const NOT_REFUSALS: ReadonlySet<number> = new Set([401, 402, 403, 408, 429]);
+
+export function judged(outcome: unknown): unknown {
+  if (!(outcome instanceof Error) || "response" in outcome) return outcome;
+  const { statusCode, error } = outcome as { statusCode?: unknown; error?: unknown };
+  if (statusCode === 401) return new (sdkErrors().KeyRejectedError)();
+  if (statusCode === 402) return new (sdkErrors().QuotaExceededError)();
+  if (statusCode === 403 && error === "client_outdated") return new (sdkErrors().ClientOutdatedError)();
+  if (statusCode === 403 && error === "relogin_required") return { status: 403, data: { error } };
+  return outcome;
+}
 
 export function refusalStatus(outcome: unknown): number | null {
   if (!outcome || typeof outcome !== "object" || (outcome as Error).name === "EdgeUnavailableError") return null;
@@ -50,7 +60,7 @@ export function createPosture(deps: { dataDir: string; log: Log; onRelogin?: (lo
     const before = of(login);
     let after: SdkPosture;
     try {
-      after = plugin().notePosture(deps.dataDir, edge.loginTag, outcome);
+      after = plugin().notePosture(deps.dataDir, edge.loginTag, judged(outcome));
     } catch (error) {
       deps.log.error("posture write failed", { error: String(error) });
       return;
