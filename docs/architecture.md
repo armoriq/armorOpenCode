@@ -10,27 +10,25 @@ Revision 2 folds in a code fact-check, a hostile design review, and a side-by-si
 
 ## 1. Constraints
 
-### 1.1 Backend contract (conmap-auto `dev` b53bdf61)
+### 1.1 Backend contract (SDK 1.3 plugin entry)
 
-| Data | Endpoint | Client |
+Every ArmorIQ call goes through `@armoriq/sdk/plugin`, one edge per login. Tokens and trust calls go to CSRG, everything else to the proxy. `src/io/edge.ts` is the only place that loads the SDK, and the network fence in `.oxlintrc.json` and CI keeps every other module off the network.
+
+| Data | Route | Client |
 |---|---|---|
-| Intent token | `POST /iap/sdk/token`. Returns 401 for a revoked key and 402 for no subscription or over quota. The token carries `policy_validation` with `denied_tools` and `held_tools`. | SDK `capturePlan` + `getIntentToken` |
-| Plan lifecycle | `POST /iap/trust/reanchor`, `POST /iap/trust/revoke`. Both bodies carry `token`, the signed token the mint returned for that plan. | SDK HTTP client (the SDK's `reanchor()` sends no token) |
-| Audit rows | `POST /iap/audit/batch` `{rows}`, at most 200 rows. Always 200, with `{written, orphan, failures: [{index, error}]}`. An invalid row is a `failures` entry, not a 400. | Plain fetch, as both reference plugins do |
-| Traces | `GET /observability/policy/lease`, then OTLP `POST /v1/traces` | SDK `ArmorIQTelemetryRuntime` |
-| Token usage | `POST /dashboard/token-usage/stream` and `/batch`, `PUT /dashboard/token-usage/runs/:id`. `/batch` answers 409 when the stream generation changed. | SDK `initializeUsageStream`, `recordTokenUsageBatch`, `reportUsageRun` |
-| History request | `GET /api-keys/device-history-sync` | Plain fetch |
-| Credentials | `~/.armoriq/credentials.json` v2, `profiles` keyed `product@host` | SDK `loadLoginContext` |
-| Relogin | Any route can answer 403 `relogin_required` | SDK `isReloginRequired` |
+| Intent token | `POST /v1/tokens` (CSRG). The plan is version 2: `{version: "2", goal, steps: [{mcp, tool, arguments}]}`, built by `planFromStated` from the arguments the model stated. Each argument is `{lit: value}`, `{free: hint}` or `{deferred: source}`. The mint carries the trigger of the user's message (`messageTrigger`: its SHA-256 and turn). A plan in another shape is refused with 400 `plan_format` and the path that failed, and the keeper does not retry it. | Keeper `tick` |
+| Plan lifecycle | `POST /v1/trust/reanchor`, `POST /v1/trust/revoke` (CSRG). A re-anchor counts only when its delta carries a change and the trigger that was sent. | Keeper `tick`, `revoke` |
+| Held call | `POST /v1/check` (proxy). conmap matches the call to a plan step by server, tool and arguments, and files the approval request itself. The plugin runs `checkPlannedCall` first, so a call whose arguments the plan does not admit is blocked without the request. | `checkHeldCall` |
+| Audit rows | `POST /v1/audit` (proxy) | `auditQueue` |
+| Policy bundle | `GET /v1/policy/bundle` (proxy) | `bundleStore` |
+| Workspace mode | `GET /v1/policy/profiles/active` (proxy) | Plugin edge |
+| Traces | `GET /v1/telemetry/lease`, then OTLP `POST /v1/traces` (proxy) | `ArmorIQTelemetryRuntime` |
+| Token usage | `POST /v1/usage/stream`, `POST /v1/usage/batch` (proxy) | `usageClient` |
+| Credentials | `~/.armoriq/credentials.json` v2, `profiles` keyed `product@host` | `loadLoginContext` |
 
-Not used:
-- `POST /dashboard/token-usage`: legacy. It answers 409 once the user, org, device and product scope has a stream.
-- `POST /observability/spans`: SDK 0.6 only.
-- `/dashboard/telemetry` and `/dashboard/session-sync`: removed.
-- `POST /iap/enforce`: deleted.
-- `/iap/verify-step`: it writes nothing, and both reference plugins leave it off by default.
+A refused mint or re-anchor raises `InvalidTokenException` or `IntentReanchorException` with `statusCode` and `error`, or `PlanFormatError` for a plan's format. The plugin maps 401 `key_rejected`, 402 and 403 `client_outdated` to the login's posture (sign in again, quota used up, update), and any other 4xx to a refusal of the plan.
 
-SDK: `@armoriq/sdk@^0.8.24`, the production package. Its default backend is production; staging comes from the `backendUrl` plugin option or `ARMORIQ_BACKEND_URL`, which the plugin passes to every SDK call.
+SDK: dev installs `@armoriq/sdk-dev` 1.3.0 under the name `@armoriq/sdk` (`"@armoriq/sdk": "npm:@armoriq/sdk-dev@^1.3.0"`), because the staging backend takes only version 2 plans. main stays on `@armoriq/sdk` 1.1.1, and dev must not be merged into main while it is on 1.3.0: the production backend refuses version 2 plans. `@armoriq/sdk-dev` defaults to staging; the plugin passes its configured backend to every SDK call, so the default does not apply.
 
 ### 1.2 OpenCode v1.18.31
 
@@ -105,12 +103,11 @@ src/
     sessions.ts        Session map, per-session snapshot file, parent/child links
     policy-source.ts   Load, compile and verify. Watch the file. Keep the last good policy.
   io/
-    outbox.ts          Per-process append log. Ack by row. Orphan adoption under a lock.
-    backend.ts         The only network module. SDK client plus two plain fetches. 5 s timeouts.
+    edge.ts            The only module that loads the SDK: one plugin edge per login.
     credentials.ts     loadLoginContext, the device-id file, the relogin marker
     shared-lock.ts     O_EXCL lockfile helper, ported from ArmorClaude live-usage
   pumps/
-    audit.ts           Every 5 s and on idle: outbox -> /iap/audit/batch
+    audit.ts           Rows into the SDK audit queue, drained to /v1/audit
     usage.ts           On idle and every 60 s: step tokens -> session-hour snapshots -> batch
     traces.ts          One telemetry runtime per process, one root span per turn
     history.ts         device-history-sync -> opencode.db -> history run
@@ -215,9 +212,9 @@ ArmorCodex's `policy_update` and `policy_command` are not exposed. The model mus
 **Registration** (`tools/intent.ts`):
 
 1. Parse the plan with ArmorClaude's lenient schema. Reject it if it names a tool the current policy forbids, so a plan only narrows.
-2. Mint through `/iap/sdk/token` with the plan attached (5 s timeout, 1 retry), then apply `denied_tools` and `held_tools` from `policy_validation`. A first registration takes about the same time as ArmorClaude's, which mints the same way. It is paid once per plan and runs inside a tool call the model is already waiting on.
-3. On success, store `plan` and `token` on the session and return. On 401, mark the session `account_revoked`. On 402, mark it `billing_blocked`. On a timeout or 5xx, return an error and leave any previous plan in place. Never mint from a tool call. That fallback is the ArmorCodex bypass that was reproduced.
-4. A revision of an existing plan calls `/iap/trust/reanchor` with a `reason` the model must supply. The plugin sends no audit row for it; ArmorIQ records the re-anchor itself.
+2. Build the version 2 plan with `planFromStated`. Each step must state every argument its call will pass: a plain value is pinned, `{"free": null}` is text the model writes at call time, `{"deferred": "step 1"}` is a value an earlier step returns, and the arguments the SDK lists in `FILE_PATH_ARGUMENTS` must be exact. The plugin plans bash and task descriptions, and the bash timeout and background options, as free. A plan the SDK cannot build is rejected with what it lacks, before any request. An MCP tool the policy bundle names on exactly one server is planned under that server and tool, as the held-call check sends it.
+3. Hand the plan to the token keeper, which mints it through `/v1/tokens` with the trigger of the user's message and applies `denied_tools` from `policy_validation`. Registration waits up to 10 s for the token and runs inside a tool call the model is already waiting on. On success, store `plan` and `token` on the session and return. A `plan_format` refusal at `/version` tells the model not to register again and the user to update; one at a step's path names it so the model can correct it. A 401 marks the login for sign in, a 402 marks it over quota; on a timeout or 5xx the keeper keeps trying and side-effecting calls stay blocked. Never mint from a tool call. That fallback is the ArmorCodex bypass that was reproduced.
+4. A revision of an existing plan re-anchors the live token through `/v1/trust/reanchor` with a `reason` the model must supply. The plugin sends no audit row for it; ArmorIQ records the re-anchor itself. A revision that sends the same version 2 plan keeps the token as it is. A revision ArmorIQ refuses (`plan_format`, too large, or another 4xx) while the previous token is still valid leaves the previous plan, token and step position in effect, revokes nothing, and the reply quotes the refusal.
 5. Revisions are limited to a fixed number per user message (default 2). The counter resets in `chat.message`. The model can still recover from a mistaken plan, but it cannot loop on the drift hint.
 
 **Detection** (`core/decide.ts`), in order:
@@ -342,7 +339,7 @@ Each step is one PR under 1000 lines and ends with its own check. Steps 2 and 3 
 
 ## 11. Open questions
 
-- **Q1. SDK line.** Resolved: the plugin targets `@armoriq/sdk` 0.8.24, the same codebase as `@armoriq/sdk-dev` with production as its default backend.
+- **Q1. SDK line.** Resolved: dev targets `@armoriq/sdk-dev` 1.3.0 through `@armoriq/sdk/plugin`, and main `@armoriq/sdk` 1.1.1 (section 1.1).
 - **Q2. Blocked rows and plan state.** Partly settled. ArmorIQ stores a reported `blocked` row without marking the plan failed, but any `blocked` row tied to a plan keeps it from reaching `completed` (conmap `hasRealBlock`). A held call is reported as `blocked`, so a plan whose held call was later approved never shows `completed`. ArmorClaude behaves the same. Fixing it is a backend change.
 - **Q3. Intent enforcement by default.** ArmorClaude's default policy is all-allow, so drift there is only recorded, even though its tool description says calls will be blocked. This design enforces the plan for side-effecting tools whenever the user is logged in. Product should confirm that default.
 
