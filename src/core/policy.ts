@@ -791,7 +791,7 @@ function expectedNames(field: string, value: Json): Json {
 }
 
 function compileProgramCondition(op: string, value: Json, where: string, restrictive: boolean): Predicate | string {
-  const lower = (v: Json) => (typeof v === "string" ? v.toLowerCase() : v);
+  const lower = (v: Json) => (typeof v === "string" && (op === "eq" || op === "in" || op === "not_in") ? v.toLowerCase() : v);
   const test = testPredicate(op, Array.isArray(value) ? value.map(lower) : lower(value), where);
   if (typeof test === "string") return test;
   const commands = (f: Fields) => bashFields(f).programs;

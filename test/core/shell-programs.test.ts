@@ -10,11 +10,11 @@ function evaluator(raw: unknown) {
 
 const effect = evaluator({ rules: [{ id: "no-curl", action: "deny", tool: "curl" }] });
 
-const onlyGit = (effect: string, op: string) =>
+const onlyGit = (effect: string, op: string, value: unknown = ["git"]) =>
   evaluator({
     schemaVersion: "armor.policy.v1",
     defaults: { decision: effect === "permit" ? "deny" : "allow" },
-    statements: [{ id: "git", effect, action: { type: "tool", eq: "Bash" }, conditions: [{ field: "bash.program", op, value: ["git"] }] }],
+    statements: [{ id: "git", effect, action: { type: "tool", eq: "Bash" }, conditions: [{ field: "bash.program", op, value }] }],
   });
 
 describe("program-name rules", () => {
@@ -135,6 +135,11 @@ describe("program-name rules", () => {
     expect(allowOthers("ls")).toBe("permit");
     expect(allowOthers("ls; git push")).toBe("forbid");
     expect(allowOthers("$X")).toBe("forbid");
+  });
+
+  test("a program pattern keeps its case", () => {
+    expect(onlyGit("forbid", "matches", "^\\D+$")("ls -la")).toBe("forbid");
+    expect(onlyGit("forbid", "matches", "^\\D+$")("7z x")).toBe("permit");
   });
 
   test("every program in the wrapper chain is a candidate, base names lowercased", () => {
