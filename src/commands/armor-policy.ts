@@ -218,7 +218,7 @@ async function confirm(file: string, id: string, now: number, dialog: ConfirmDia
   const compiled = compilePolicy(proposal.document);
   if (!compiled.ok || canonicalPolicyHash(normalizePolicyIr(proposal.document)) !== proposal.proposalHash) return `${proposal.id} failed its integrity check. Stage the change again.`;
   const answer = await dialog(`Apply this change to the local ArmorIQ policy (${file})?\n\n${proposal.reason}\n${proposal.summary}\n\nClick Apply only if you asked for this change yourself.`);
-  if (answer === "untrusted") return `Not applied: NODE_OPTIONS is set in OpenCode's environment, so the confirm dialog is not trusted. Start OpenCode without it and stage the change again.`;
+  if (answer === "no-program") return `Not applied: a policy change is applied only after you click Apply in a system dialog, and no dialog program was found. Install zenity or kdialog and stage the change again, or edit ${file} yourself.`;
   if (answer === "unavailable") return `Not applied: a policy change is applied only after you click Apply in a system dialog, and none can be shown here (no desktop session, or over SSH). Edit ${file} yourself instead.`;
   if (answer !== "apply") return `Not applied: the dialog was cancelled or closed. Stage the change again to retry.`;
   if (load(file).version !== proposal.baseVersion) return `The policy file changed while the dialog was open. Stage the change again.`;

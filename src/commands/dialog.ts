@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 
-export type DialogAnswer = "apply" | "cancel" | "unavailable" | "untrusted";
+export type DialogAnswer = "apply" | "cancel" | "unavailable" | "no-program";
 export type ConfirmDialog = (text: string) => Promise<DialogAnswer>;
 export type RunResult = { code: number | null; stdout: string; stderr: string; missing: boolean };
 export type Run = (cmd: string, args: readonly string[], env: Record<string, string>, timeoutMs: number) => Promise<RunResult>;
@@ -15,7 +15,8 @@ const APPLESCRIPT = [
   'return "cancel"',
   "end run",
 ];
-const DISPLAY_VARS = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"];
+const DISPLAY_VARS = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "HOME"];
+const NO_DISPLAY = /cannot open display|could not connect to display|cannot connect to x server|failed to open display/i;
 const UNSAFE_CHARS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
 
 export const dialogText = (text: string): string =>
@@ -43,7 +44,6 @@ export function nativeConfirmDialog(env: NodeJS.ProcessEnv = process.env, platfo
   const childEnv = dialogEnv(env, platform);
   const timeoutMs = (TIMEOUT_S + 10) * 1000;
   return async (raw) => {
-    if (env.NODE_OPTIONS) return "untrusted";
     if (env.SSH_CONNECTION || env.SSH_TTY) return "unavailable";
     const text = dialogText(raw);
     if (platform === "darwin") {
@@ -60,9 +60,10 @@ export function nativeConfirmDialog(env: NodeJS.ProcessEnv = process.env, platfo
     for (const [cmd, args] of tools) {
       const r = await run(cmd, args, childEnv, timeoutMs);
       if (r.missing) continue;
-      return r.code === 0 ? "apply" : r.code === 1 || r.code === 5 ? "cancel" : "unavailable";
+      if (r.code === 0) return "apply";
+      return (r.code === 1 || r.code === 5) && !NO_DISPLAY.test(r.stderr) ? "cancel" : "unavailable";
     }
-    return "unavailable";
+    return "no-program";
   };
 }
 

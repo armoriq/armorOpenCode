@@ -206,10 +206,10 @@ describe("confirm needs a click in the system dialog", () => {
     expect(await run(file, `confirm ${id}`)).toContain("No staged policy change");
   });
 
-  test("without a dialog, or with an untrusted environment, nothing is applied", async () => {
+  test("without a dialog or a dialog program, nothing is applied", async () => {
     const file = fresh();
     expect(await run(file, `confirm ${stagedId(await run(file, "add deny bash"))}`, undefined, undefined, clicks("unavailable"))).toContain("none can be shown here");
-    expect(await run(file, `confirm ${stagedId(await run(file, "add deny bash"))}`, undefined, undefined, clicks("untrusted"))).toContain("NODE_OPTIONS");
+    expect(await run(file, `confirm ${stagedId(await run(file, "add deny bash"))}`, undefined, undefined, clicks("no-program"))).toContain("Install zenity or kdialog");
     expect(await runPolicyVerb(parsePolicyVerb(["confirm", stagedId(await run(file, "add deny bash"))])!, file)).toContain("none can be shown here");
     expect(() => readFileSync(file)).toThrow();
   });
