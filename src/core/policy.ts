@@ -313,22 +313,29 @@ function str(value: unknown): string {
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "csh", "tcsh", "fish"]);
-const KEYWORDS = new Set(["!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac", "coproc"]);
+const KEYWORDS = new Set(["!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac", "coproc", "function"]);
+const EVAL_SOURCES = new Set(["ssh-agent", "direnv", "brew", "pyenv", "rbenv", "fnm", "mise", "zoxide", "starship"]);
 const MAX_WRAPPERS = 8;
 const MAX_DEPTH = 8;
 const MAX_NEST = 32;
 const REDIRECT = /<<<|<<-|<<|[<>&][<>&|]*/y;
 
-type Word = { text: string; known: boolean; quoted: boolean };
+type Word = { text: string; known: boolean; quoted: boolean; sub?: string; proc?: boolean };
 type Simple = { words: Word[]; stdinUnknown: boolean; scripts: string[] };
 export type ShellCommand = { programs: string[]; known: boolean };
 type Spec = { value: string; optional?: string; long?: string[]; operands?: number };
 
 const ENV: Spec = { value: "aCLPSu", long: ["argv0", "chdir", "split-string", "unset"] };
+const WATCH: Spec = { value: "nq", long: ["interval", "equexit"] };
 const WRAPPERS: Record<string, Spec> = {
   command: { value: "" },
   builtin: { value: "" },
   nohup: { value: "" },
+  noglob: { value: "" },
+  nocorrect: { value: "" },
+  unbuffer: { value: "" },
+  caffeinate: { value: "tw" },
+  flock: { value: "wE", long: ["timeout", "conflict-exit-code", "fcntl-start", "fcntl-length", "fd"], operands: 1 },
   setsid: { value: "" },
   busybox: { value: "" },
   exec: { value: "a" },
@@ -339,8 +346,7 @@ const WRAPPERS: Record<string, Spec> = {
   timeout: { value: "ks", long: ["kill-after", "signal"], operands: 1 },
   doas: { value: "uC" },
   sudo: {
-    value: "aCcDgpRrTtUu",
-    optional: "h",
+    value: "aCcDghpRrTtUu",
     long: ["close-from", "login-class", "chdir", "group", "host", "prompt", "chroot", "role", "type", "command-timeout", "other-user", "user", "auth-type"],
   },
   xargs: { value: "adEIPLns", optional: "eil", long: ["arg-file", "delimiter", "max-args", "max-procs", "max-chars", "process-slot-var"] },
@@ -392,7 +398,7 @@ function lex(t: string): { commands: Simple[]; subs: string[] } {
   const commands: Simple[] = [];
   const subs: string[] = [];
   const heredocs: { delim: string; quoted: boolean; strip: boolean; cmd: Simple }[] = [];
-  const fresh = () => ({ text: "", known: true, quoted: false, glob: false, bracket: false, brace: false, started: false });
+  const fresh = () => ({ text: "", known: true, quoted: false, glob: false, bracket: false, brace: false, started: false, parts: 0, cmd: "", proc: false });
   let cmd: Simple = { words: [], stdinUnknown: false, scripts: [] };
   let word = fresh();
   let redir: "" | "in" | "out" | "here" | "doc" | "doc-" = "";
@@ -400,7 +406,8 @@ function lex(t: string): { commands: Simple[]; subs: string[] } {
   const endWord = () => {
     if (!word.started) return;
     const braces = word.brace && /\{[^}]*(,|\.\.)[^}]*\}/.test(word.text);
-    const w: Word = { text: word.text, known: word.known && !word.glob && !braces, quoted: word.quoted };
+    const sub = word.text === "" && word.parts === 1 && word.cmd && !word.proc ? word.cmd : undefined;
+    const w: Word = { text: word.text, known: word.known && !word.glob && !braces, quoted: word.quoted, sub, proc: word.proc };
     if (redir === "here") {
       if (w.known) cmd.scripts.push(w.text);
       else cmd.stdinUnknown = true;
@@ -419,13 +426,17 @@ function lex(t: string): { commands: Simple[]; subs: string[] } {
     const j = closeGroup(t, i, open, close);
     const body = t.slice(i, j);
     if (open === "(" || /\$\(|`/.test(body)) subs.push(body);
+    if (open === "(") word.cmd = body;
+    word.parts++;
     word.known = false;
     word.started = true;
     return j + 1;
   };
   const tick = (i: number): number => {
     const j = closeTick(t, i + 1);
-    subs.push(t.slice(i + 1, j).replace(/\\([\\`$])/g, "$1"));
+    word.cmd = t.slice(i + 1, j).replace(/\\([\\`$])/g, "$1");
+    subs.push(word.cmd);
+    word.parts++;
     word.known = false;
     word.started = true;
     return j + 1;
@@ -437,6 +448,7 @@ function lex(t: string): { commands: Simple[]; subs: string[] } {
     if (n === "'" && !quoted) {
       let j = i + 2;
       while (j < t.length && t[j] !== "'") j += t[j] === "\\" ? 2 : 1;
+      word.parts++;
       word.known = false;
       word.started = true;
       return j + 1;
@@ -522,7 +534,10 @@ function lex(t: string): { commands: Simple[]; subs: string[] } {
     } else if (c === "\n") {
       endCommand(false);
       i = readHeredocs(i + 1);
-    } else if ((c === "<" || c === ">") && t[i + 1] === "(") i = nested(i + 2, "(", ")");
+    } else if ((c === "<" || c === ">") && t[i + 1] === "(") {
+      word.proc = true;
+      i = nested(i + 2, "(", ")");
+    }
     else if (c === "<" || c === ">" || (c === "&" && t[i + 1] === ">")) {
       if (word.started && !word.quoted && /^(\d+|\{[A-Za-z_]\w*\})$/.test(word.text)) word = fresh();
       else endWord();
@@ -630,7 +645,7 @@ function resolve(cmd: Simple, depth: number): ShellCommand[] {
   const programs: string[] = [];
   let i = 0;
   for (;;) {
-    while (i < words.length && (ASSIGNMENT.test(words[i]!.text) || (words[i]!.known && !words[i]!.quoted && KEYWORDS.has(words[i]!.text)))) i++;
+    while (i < words.length && (ASSIGNMENT.test(words[i]!.text) || (words[i]!.known && !words[i]!.quoted && KEYWORDS.has(words[i]!.text)))) i += words[i]!.text === "function" ? 2 : 1;
     if (i >= words.length) return programs.length ? [{ programs, known: true }] : [];
     const word = words[i++]!;
     if (!word.known || programs.length >= MAX_WRAPPERS) return [{ programs, known: false }];
@@ -651,8 +666,10 @@ function resolve(cmd: Simple, depth: number): ShellCommand[] {
         } else if (words[i]?.text === "-") i++;
         else break;
       }
-    } else if (program === "eval") {
+    } else if (program === "eval" || program === "watch") {
+      if (program === "watch") i = options(words, i, WATCH);
       const rest = words.slice(i);
+      if (rest.length === 1 && rest[0]!.sub !== undefined && evalSource(rest[0]!.sub, depth)) return [{ programs, known: true }];
       if (rest.some((w) => !w.known)) return [{ programs, known: false }];
       return prefixed(programs, parse(rest.map((w) => w.text).join(" "), depth + 1));
     } else if (program === "find") {
@@ -665,12 +682,30 @@ function resolve(cmd: Simple, depth: number): ShellCommand[] {
         k = e;
       }
       return out;
+    } else if (program === "trap") {
+      const action = words[words[i]?.text === "--" ? i + 1 : i];
+      if (!action) return [{ programs, known: true }];
+      if (!action.known) return [{ programs, known: false }];
+      return prefixed(programs, parse(action.text, depth + 1));
+    } else if (program === "." || program === "source") {
+      return [{ programs, known: !words.slice(i).some((w) => w.proc) }];
+    } else if (program === "arch") {
+      while (words[i]?.known && words[i]!.text.startsWith("-")) i += /^-(arch|e|d)$/.test(words[i]!.text) ? 2 : 1;
     } else if (SHELLS.has(program)) return resolveShell(cmd, words, i, programs, depth);
     else if (Object.hasOwn(WRAPPERS, program)) {
       const spec = WRAPPERS[program]!;
-      i = options(words, i, spec) + (spec.operands ?? 0);
+      let shell = false;
+      i = options(words, i, spec, (name) => (shell = program === "flock" && (name === "c" || name === "command")));
+      if (!shell) i += spec.operands ?? 0;
+      if (program === "flock" && !shell && words[i]?.known && /^(-c|--command)$/.test(words[i]!.text)) shell = Boolean(++i);
+      if (shell) return words[i]?.known ? prefixed(programs, parse(words[i]!.text, depth + 1)) : [{ programs, known: false }];
     } else return [{ programs, known: true }];
   }
+}
+
+function evalSource(sub: string, depth: number): boolean {
+  const inner = parse(sub, depth + 1);
+  return inner.length === 1 && inner[0]!.known && inner[0]!.programs.length === 1 && EVAL_SOURCES.has(inner[0]!.programs[0]!);
 }
 
 function parse(text: string, depth: number): ShellCommand[] {
