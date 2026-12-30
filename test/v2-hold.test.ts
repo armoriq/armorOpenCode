@@ -365,6 +365,16 @@ describe("an MCP review hold", () => {
     expect((routed("check")[1]!.body as { delegation_id?: unknown }).delegation_id).toBe("req-u");
   });
 
+  test("two identical retries of one filed call at once run once, and the other stays held", async () => {
+    standIn.answer("check", () => ({ status: 200, body: { allowed: false, enforcementAction: "hold", reason: "review", approval: { delegationId: "req-r" } } }));
+    expect((await attempt(tool, "review-9"))?.message).toContain("Approval request req-r");
+    standIn.answer("check", () => ({ status: 200, body: { allowed: true, enforcementAction: "allow", reason: "approved_delegation" } }));
+    const both = await Promise.all([attempt(tool, "review-10"), attempt(tool, "review-11")]);
+    expect(both.filter((r) => r === null)).toHaveLength(1);
+    expect(both.find((r) => r !== null)?.decision).toMatchObject({ kind: "hold", ruleId: "mcp_server.review_required" });
+    expect(routed("check").filter((r) => (r.body as { delegation_id?: unknown }).delegation_id === "req-r")).toHaveLength(1);
+  });
+
   test("a filed call that ArmorIQ then blocks is not run on retry by a plain allow", async () => {
     standIn.answer("check", () => ({ status: 200, body: { allowed: false, enforcementAction: "hold", reason: "review", approval: { delegationId: "req-d" } } }));
     expect((await attempt(tool, "review-6"))?.message).toContain("Approval request req-d");

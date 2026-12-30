@@ -89,6 +89,21 @@ const UNPLANNED = {
 
 export const UNREACHABLE_HINT = "the ArmorIQ backend is unreachable, so only read calls run. Run `/armor status` to check it, then retry.";
 
+const heldChecks = new Map<string, Promise<void>>();
+
+function serially<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const next = (heldChecks.get(key) ?? Promise.resolve()).then(run);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  heldChecks.set(key, settled);
+  void settled.then(() => {
+    if (heldChecks.get(key) === settled) heldChecks.delete(key);
+  });
+  return next;
+}
+
 export class Runtime {
   readonly sessions: SessionStore;
   readonly policy: PolicySource;
@@ -247,8 +262,11 @@ export class Runtime {
       const store = this.keeper.storeFor(edge);
       const sessionId = this.sessions.root(call.sessionId).id;
       const checked = { ...step, arguments: { ...call.args } };
-      if (review) filed = (await store.read(sessionId))?.holdMemo?.[heldCallKey(checked)] !== undefined;
-      answer = await plugin().checkHeldCall(edge, store, sessionId, { ...checked, ...(login.email ? { userEmail: login.email } : {}) });
+      const key = heldCallKey(checked);
+      ({ filed, answer } = await serially(`${sessionId}\0${key}`, async () => ({
+        filed: review && (await store.read(sessionId))?.holdMemo?.[key] !== undefined,
+        answer: await plugin().checkHeldCall(edge, store, sessionId, { ...checked, ...(login.email ? { userEmail: login.email } : {}) }),
+      })));
       if (answer.kind !== "no_token") this.posture.note(login, { status: answer.kind === "retry_later" ? 429 : 200 });
     } catch (error) {
       this.posture.note(login, error);
