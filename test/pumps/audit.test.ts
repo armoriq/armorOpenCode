@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startStandIn, type StandIn } from "@armoriq/sdk-next/plugin/testing";
 import { rowIdFor } from "../../src/io/audit-migrate.ts";
@@ -46,6 +46,12 @@ async function setup(opts: { current?: () => Login | null; dataDir?: string; tim
   pumps.push(pump);
   return { pump, me, lines, dataDir, outcomes, standIn };
 }
+
+const onDisk = (dataDir: string, tool: string) =>
+  existsSync(join(dataDir, "audit")) &&
+  readdirSync(join(dataDir, "audit"), { recursive: true, withFileTypes: true }).some(
+    (f) => f.isFile() && readFileSync(join(f.parentPath, f.name), "utf8").includes(`"tool":"${tool}"`),
+  );
 
 const auditRequests = () => standIn!.requests.filter((r) => r.route === "audit");
 const sentRows = () => auditRequests().flatMap((r) => (r.body as { rows: AuditRow[] }).rows);
@@ -233,6 +239,40 @@ describe("audit pump on the SDK audit queue", () => {
     await pump.stop();
     expect(Date.now() - started).toBeLessThan(2_500);
     expect(sentRows().map((r) => r.tool)).toEqual(["blocked-at-exit"]);
+  });
+
+  test("enqueue leaves the disk write to the next turn of the event loop, off the hook's path", async () => {
+    const { pump, dataDir } = await setup();
+    pump.enqueue(row("deferred"));
+    expect(onDisk(dataDir, "deferred")).toBe(false);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(onDisk(dataDir, "deferred")).toBe(true);
+  });
+
+  test("a blocked row is on disk before enqueue returns", async () => {
+    const { pump, dataDir } = await setup();
+    pump.enqueue(row("refused", { status: "blocked" }));
+    expect(onDisk(dataDir, "refused")).toBe(true);
+  });
+
+  test("a blocked row survives a SIGTERM no handler catches, and the next process sends it", async () => {
+    const dataDir = scratch();
+    const { pump } = await setup({ dataDir });
+    const child = Bun.spawnSync(["bun", join(import.meta.dir, "audit-child.ts"), dataDir, standIn!.url, "blocked-at-term", "blocked", "sigterm"], { stderr: "pipe" });
+    expect(child.signalCode).toBe("SIGTERM");
+    expect(onDisk(dataDir, "blocked-at-term")).toBe(true);
+    pump.kick();
+    await until(() => sentRows().some((r) => r.tool === "blocked-at-term"));
+  });
+
+  test("a row enqueued just before the process exits is on disk and sent by the next process", async () => {
+    const dataDir = scratch();
+    const { pump } = await setup({ dataDir });
+    const child = Bun.spawnSync(["bun", join(import.meta.dir, "audit-child.ts"), dataDir, standIn!.url, "written-at-exit"], { stderr: "pipe" });
+    expect(child.exitCode).toBe(0);
+    expect(onDisk(dataDir, "written-at-exit")).toBe(true);
+    pump.kick();
+    await until(() => sentRows().some((r) => r.tool === "written-at-exit"));
   });
 
   test("rows a held-back pump still has at stop are sent by the next pump on the same data dir", async () => {
