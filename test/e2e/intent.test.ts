@@ -119,14 +119,14 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
     "in a Quiet workspace a planless and a forbidden call both run, and the row says Block would have stopped it",
     async () => {
       backend.reset();
-      backend.on("GET /policies/profiles/active", { body: { version: 1, policy: null, enforcementMode: "shadow", monitorNotices: false } });
+      backend.on("GET /v1/policy/profiles/active", { body: { version: 1, policy: null, enforcementMode: "shadow", monitorNotices: false } });
       const noBash = { schemaVersion: "armor.policy.v1", defaults: { decision: "allow" }, statements: [{ id: "no-bash", effect: "forbid", action: { type: "tool", eq: "bash" } }] };
       const { run, results } = await runScenario({ model, backend, plugin: DIST_PLUGIN, calls: [bash, write], orgMode: "workspace", policy: noBash });
 
       expect(run.exitCode).toBe(0);
       expect(resultFor(results, "bash")[0]?.content).toContain("f1.txt");
       expect(resultFor(results, "write")[0]?.content).not.toContain("ArmorIQ");
-      expect(routes(backend)).toContain("GET /policies/profiles/active");
+      expect(routes(backend)).toContain("GET /v1/policy/profiles/active");
       expect(routes(backend)).not.toContain("POST /v1/tokens");
       expect(routes(backend)).not.toContain("POST /iap/sdk/enforce");
       const rows = backend.requests().filter((r) => r.path === "/v1/audit").flatMap((r: any) => r.body.rows);
@@ -198,12 +198,12 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
       backend.reset();
       await scenario([plan("bash"), bash]);
       const seen = routes(backend);
-      for (const route of ["POST /dashboard/token-usage/stream", "POST /dashboard/token-usage/batch", "GET /observability/policy/lease", "POST /v1/traces"])
+      for (const route of ["POST /v1/usage/stream", "POST /v1/usage/batch", "GET /v1/telemetry/lease", "POST /v1/traces"])
         expect(seen).toContain(route);
       // The reachability probe (GET /auth/health) is the one call that deliberately carries no key.
       for (const r of backend.requests().filter((r) => r.path !== "/auth/health")) expect(r.authorization ?? "").toContain(TEST_API_KEY);
       for (const r of backend.requests()) expect([`${r.method} ${r.path}`, r.client]).toEqual([`${r.method} ${r.path}`, `armoropencode/${pkg.version}`]);
-      const batches = backend.requests().filter((r) => r.path === "/dashboard/token-usage/batch").map((r: any) => r.body);
+      const batches = backend.requests().filter((r) => r.path === "/v1/usage/batch").map((r: any) => r.body);
       const records = batches.flatMap((b) => b.calls.flatMap((c: any) => c.records.map((r: any) => ({ ...r, sessionId: c.sessionId, batch: b }))));
       expect(records.length).toBeGreaterThan(0);
       const spans = backend.requests().filter((r) => r.path === "/v1/traces").flatMap((r) => decodeSpans(r.bytes));

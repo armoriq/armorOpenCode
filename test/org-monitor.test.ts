@@ -2,6 +2,7 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { startStandIn } from "@armoriq/sdk-next/plugin/testing";
 import { hostFor, type ArmorHost } from "../src/host.ts";
 import { GuardDenied, Runtime } from "../src/runtime.ts";
 import { createOrgMode, type OrgMode } from "../src/state/org-mode.ts";
@@ -117,43 +118,39 @@ describe("workspace Monitor on OpenCode", () => {
 });
 
 describe("the workspace mode source", () => {
-  test("starts in Block until the workspace answers, asks as a Monitor-aware client, keeps the answer on disk", async () => {
-    const seen: Record<string, string | null>[] = [];
+  test("starts in Block until the workspace answers, asks through the SDK as a Monitor-aware client, keeps the answer on disk", async () => {
+    const standIn = await startStandIn();
     let reply: unknown = { version: 3, policy: null, enforcementMode: "shadow", monitorNotices: true };
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch(req) {
-        seen.push({ path: new URL(req.url).pathname, aware: req.headers.get("x-armoriq-monitor-aware"), client: req.headers.get("x-armoriq-client") });
-        return Response.json(reply);
-      },
-    });
+    standIn.answer("profilesActive", () => ({ status: 200, body: reply }));
     try {
       const file = path.join(mkdtempSync(path.join(tmpdir(), "aoc-org-")), "org-mode.json");
       const log = { info() {}, warn() {}, error() {} };
-      const login = { ...stub.login(), backend: `http://127.0.0.1:${server.port}` };
-      const source = createOrgMode(file, log);
+      const login = { ...stub.login(), backend: standIn.url };
+      const outcomes: unknown[] = [];
+      const source = createOrgMode(file, log, undefined, (who, outcome) => void outcomes.push([who.apiKey, (outcome as { status?: number }).status]));
       expect(source.current(login)).toEqual({ mode: "enforce", notices: false });
       expect(source.known(login)).toBe(false);
 
-      source.refresh(login);
-      await Bun.sleep(100);
+      await source.refresh(login);
       expect(source.current(login)).toEqual({ mode: "shadow", notices: true });
-      expect(seen[0]).toMatchObject({ path: "/policies/profiles/active", aware: "1" });
-      expect(seen[0]!.client).toStartWith("armoropencode");
+      const req = standIn.requests[0]!;
+      expect(req).toMatchObject({ route: "profilesActive", method: "GET", path: "/v1/policy/profiles/active" });
+      expect(req.headers["x-api-key"]).toBe(login.apiKey);
+      expect(req.headers["x-armoriq-monitor-aware"]).toBe("1");
+      expect(String(req.headers["x-armoriq-client"])).toStartWith("armoropencode");
+      expect(outcomes).toEqual([[login.apiKey, 200]]);
 
       reply = { enforcementMode: "enforce" };
-      source.refresh(login);
-      await Bun.sleep(100);
+      await source.refresh(login);
       expect(createOrgMode(file, log).current(login)).toEqual({ mode: "enforce", notices: false });
       expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ mode: "enforce", notices: false });
 
       reply = { message: "nope" };
-      source.refresh(login);
-      await Bun.sleep(100);
+      await source.refresh(login);
       expect(source.current(login).mode).toBe("enforce");
+      expect(standIn.requests.map((r) => r.route)).toEqual(["profilesActive", "profilesActive", "profilesActive"]);
     } finally {
-      server.stop(true);
+      await standIn.close();
     }
   });
 });
@@ -236,10 +233,11 @@ describe("the workspace mode source, edge cases", () => {
   });
 
   test("a live reply must use enforcementMode and an unbound cache cannot confirm Monitor", async () => {
-    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ mode: "enforce", notices: true }) });
+    const standIn = await startStandIn();
+    standIn.answer("profilesActive", () => ({ status: 200, body: { mode: "enforce", notices: true } }));
     try {
       const file = tmpFile();
-      const login = { ...loginFor("org-1"), backend: `http://127.0.0.1:${server.port}` };
+      const login = { ...loginFor("org-1"), backend: standIn.url };
       const source = createOrgMode(file, log);
       await source.refresh(login);
       expect(source.current(login)).toEqual({ mode: "enforce", notices: false });
@@ -249,7 +247,7 @@ describe("the workspace mode source, edge cases", () => {
       expect(unbound.known(login)).toBe(false);
       expect(unbound.current(login)).toEqual({ mode: "enforce", notices: false });
     } finally {
-      server.stop(true);
+      await standIn.close();
     }
   });
 
@@ -342,39 +340,30 @@ describe("an unknown workspace mode through Runtime.before", () => {
   });
 });
 
-test("a 401 from the workspace mode request is reported so the developer is asked to sign in", async () => {
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ message: "Unauthorized" }, { status: 401 }) });
+test("a rejected key on the workspace mode request reaches the login's posture and leaves Block", async () => {
+  const standIn = await startStandIn();
+  standIn.answer("profilesActive", () => ({ status: 401, body: { code: "key_rejected" } }));
   try {
-    const reasons: string[] = [];
-    const login = { ...stub.login(), backend: `http://127.0.0.1:${server.port}` };
-    const source = createOrgMode(path.join(mkdtempSync(path.join(tmpdir(), "aoc-org-")), "org-mode.json"), { info() {}, warn() {}, error() {} }, undefined, (reason) => void reasons.push(reason));
+    const outcomes: unknown[] = [];
+    const login = { ...stub.login(), backend: standIn.url };
+    const source = createOrgMode(path.join(mkdtempSync(path.join(tmpdir(), "aoc-org-")), "org-mode.json"), { info() {}, warn() {}, error() {} }, undefined, (who, outcome) => void outcomes.push([who, outcome]));
     await source.refresh(login);
-    expect(reasons).toEqual(["workspace mode request returned 401"]);
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toEqual([login, expect.objectContaining({ name: "KeyRejectedError" })]);
     expect(source.current(login).mode).toBe("enforce");
+    expect(source.known(login)).toBe(false);
   } finally {
-    server.stop(true);
+    await standIn.close();
   }
 });
 
-test("a 401 for a login that is no longer current is not reported", async () => {
-  let release!: () => void;
-  const gate = new Promise<void>((r) => (release = r));
-  const reasons: string[] = [];
-  const source = createOrgMode(
-    path.join(mkdtempSync(path.join(tmpdir(), "aoc-org-")), "org-mode.json"),
-    { info() {}, warn() {}, error() {} },
-    async (login) => {
-      if (login.orgId === "org-old") {
-        await gate;
-        return "unauthorized";
-      }
-      return { mode: "enforce", notices: false };
-    },
-    (reason) => void reasons.push(reason),
-  );
-  const old = source.refresh({ ...stub.login(), orgId: "org-old" });
-  await source.refresh({ ...stub.login(), orgId: "org-new" });
-  release();
-  await old;
-  expect(reasons).toEqual([]);
+test("an unreachable edge is reported as an error and leaves Block", async () => {
+  const standIn = await startStandIn();
+  const login = { ...stub.login(), backend: standIn.url };
+  await standIn.close();
+  const outcomes: unknown[] = [];
+  const source = createOrgMode(path.join(mkdtempSync(path.join(tmpdir(), "aoc-org-")), "org-mode.json"), { info() {}, warn() {}, error() {} }, undefined, (_who, outcome) => void outcomes.push(outcome));
+  await source.refresh(login);
+  expect(outcomes).toEqual([expect.any(Error)]);
+  expect(source.current(login).mode).toBe("enforce");
 });

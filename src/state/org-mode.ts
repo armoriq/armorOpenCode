@@ -1,11 +1,9 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { authHeaders } from "../io/backend-audit.ts";
+import { plugin, readyEdge } from "../io/edge.ts";
 import type { Log, Login } from "../types.ts";
 
-// The workspace's Tools mode from GET /policies/profiles/active: Quiet is shadow, Show in chat is
-// shadow with notices, Block is enforce.
 export type OrgMode = { mode: "shadow" | "enforce"; notices: boolean };
 
 export interface OrgModeSource {
@@ -17,7 +15,8 @@ export interface OrgModeSource {
 }
 
 const UNKNOWN: OrgMode = { mode: "enforce", notices: false };
-const FETCH_TIMEOUT_MS = 5_000;
+
+export type Report = (login: Login, outcome: unknown) => void;
 
 export const orgModeForced = (env: NodeJS.ProcessEnv = process.env) => env.ARMORIQ_ORG_MODE?.trim() === "enforce";
 
@@ -40,22 +39,24 @@ const cacheScopeOf = (login: Login) =>
 const workspaceOf = (login: Login) =>
   cacheScopeOf(login) ?? JSON.stringify([login.backend, login.orgId, login.userId, login.apiKey]);
 
-export async function fetchOrgMode(login: Login): Promise<OrgMode | null | "unauthorized"> {
-  const res = await fetch(`${login.backend}/policies/profiles/active`, {
-    headers: authHeaders(login.apiKey),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+export async function fetchOrgMode(login: Login, report: Report = () => {}): Promise<OrgMode | null> {
+  const edge = readyEdge(login);
+  if (!edge) return null;
+  const res = await edge.request(plugin().ROUTES.profilesActive, "hook", { passRefusals: true }).catch((error: unknown) => {
+    report(login, error);
+    throw error;
   });
-  if (res.status === 401) return "unauthorized";
-  if (!res.ok) return null;
-  return parse(await res.json().catch(() => null));
+  report(login, res);
+  return res.status >= 200 && res.status < 300 ? parse(res.data) : null;
 }
 
 export function createOrgMode(
   file: string,
   log: Log,
-  fetcher: (login: Login) => Promise<OrgMode | null | "unauthorized"> = fetchOrgMode,
-  onUnauthorized: (reason: string, login: Login) => void = () => {},
+  fetcher?: (login: Login) => Promise<OrgMode | null>,
+  report: Report = () => {},
 ): OrgModeSource {
+  const ask = fetcher ?? ((login: Login) => fetchOrgMode(login, report));
   let cached: OrgMode | null = null;
   let cachedFor: string | null = null;
   try {
@@ -94,12 +95,8 @@ export function createOrgMode(
       latest = workspace;
       const running = inflight.get(workspace);
       if (running) return running;
-      const request = fetcher(login)
+      const request = ask(login)
         .then((next) => {
-          if (next === "unauthorized") {
-            if (workspace === latest) onUnauthorized("workspace mode request returned 401", login);
-            return;
-          }
           if (!next || workspace !== latest || (next.mode === cached?.mode && next.notices === cached.notices && workspace === cachedFor)) return;
           cached = next;
           cachedFor = workspace;

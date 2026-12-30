@@ -1,18 +1,21 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { startStandIn, type StandIn } from "@armoriq/sdk-next/plugin/testing";
 import { createTracePump, type TracePump } from "../../src/pumps/traces.ts";
-import type { Log, SessionID, ToolCall, TurnEvent } from "../../src/types.ts";
+import type { Log, Login, SessionID, ToolCall, TurnEvent } from "../../src/types.ts";
+import pkg from "../../package.json" with { type: "json" };
+import { memoryLog } from "../io/helpers/stub.ts";
 import { startStubBackend, waitFor, type StubBackend } from "./stub-backend.ts";
 
 const log: Log = process.env.DEBUG_TRACES ? { info: console.log, warn: console.log, error: console.log } : { info() {}, warn() {}, error() {} };
 const sid = "ses_trace" as SessionID;
 
 let stub: StubBackend;
+let standIn: StandIn | undefined;
 const pumps: TracePump[] = [];
 
-function pump() {
-  const login = stub.login();
-  const p = createTracePump({ login: () => login, log }, { intervalMs: 60_000 });
+function pump(login: Login = stub.login(), logTo: Log = log) {
+  const p = createTracePump({ login: () => login, log: logTo }, { intervalMs: 60_000 });
   pumps.push(p);
   p.start();
   return p;
@@ -40,12 +43,18 @@ function turn(p: TracePump, t0: number) {
 }
 
 beforeEach(() => {
+  delete process.env.ARMORIQ_PROXY_URL;
+  delete process.env.ARMORIQ_CSRG_URL;
   stub = startStubBackend();
 });
 
 afterEach(async () => {
   await Promise.all(pumps.splice(0).map((p) => p.stop()));
   stub.stop();
+  await standIn?.close();
+  standIn = undefined;
+  delete process.env.ARMORIQ_PROXY_URL;
+  delete process.env.ARMORIQ_CSRG_URL;
 });
 
 describe("trace pump against a stub lease and OTLP receiver", () => {
@@ -107,6 +116,62 @@ describe("trace pump against a stub lease and OTLP receiver", () => {
     await Bun.sleep(1_000);
     expect(stub.calls.traces).toBe(0);
     expect(stub.spans).toEqual([]);
+  });
+});
+
+describe("where traces go", () => {
+  test("the lease and the spans go to the proxy the login pairs with, never to the login origin", async () => {
+    standIn = await startStandIn();
+    standIn.answer("telemetryLease", () => ({
+      status: 200,
+      body: { captureMode: "metadata", revision: 1, expiresAt: new Date(Date.now() + 3_600_000).toISOString() },
+    }));
+    process.env.ARMORIQ_PROXY_URL = standIn.url;
+    process.env.ARMORIQ_CSRG_URL = standIn.url;
+    turn(pump(), Date.now());
+    const sent = (route: string) => standIn!.requests.filter((r) => r.route === route);
+    await waitFor(() => sent("traces").length > 0, 10_000, "spans at the proxy");
+
+    const lease = sent("telemetryLease")[0]!;
+    expect(lease.method).toBe("GET");
+    expect(lease.headers["x-api-key"]).toBe(stub.login().apiKey);
+    expect(lease.headers["x-armoriq-client"]).toBe(`armoropencode/${pkg.version}`);
+    expect(sent("traces")[0]!.path).toBe("/v1/traces");
+    expect(standIn.requests.every((r) => r.route === "telemetryLease" || r.route === "traces")).toBe(true);
+    expect(stub.calls).toMatchObject({ lease: 0, traces: 0, other: [] });
+  });
+
+  test("a login with no proxy sends nothing and says so once", async () => {
+    const { log: memory, lines } = memoryLog();
+    const p = pump(stub.login({ backend: "https://login.unpaired.invalid" }), memory);
+    turn(p, Date.now());
+    turn(p, Date.now() + 100);
+    await waitFor(() => lines.some((l) => l.message.includes("no proxy")), 5_000, "the warning");
+    await Bun.sleep(100);
+    expect(lines.filter((l) => l.message.includes("no proxy"))).toHaveLength(1);
+    expect(stub.calls).toMatchObject({ lease: 0, traces: 0, other: [] });
+  });
+
+  test("an unpaired login warns once even after the user switches away and back", async () => {
+    const { log: memory, lines } = memoryLog();
+    const unpaired = stub.login({ backend: "https://login.unpaired.invalid" });
+    let current = unpaired;
+    const p = createTracePump({ login: () => current, log: memory }, { intervalMs: 60_000 });
+    pumps.push(p);
+    p.start();
+    const warnings = () => lines.filter((l) => l.message.includes("no proxy"));
+    turn(p, Date.now());
+    await waitFor(() => warnings().length > 0, 5_000, "the first warning");
+    await Bun.sleep(50);
+    current = stub.login();
+    turn(p, Date.now() + 100);
+    await waitFor(() => stub.calls.traces > 0, 10_000, "spans from the paired login");
+    await Bun.sleep(50);
+    current = unpaired;
+    turn(p, Date.now() + 200);
+    await Bun.sleep(200);
+    expect(warnings()).toHaveLength(1);
+    expect(warnings()[0]!.level).toBe("warn");
   });
 });
 

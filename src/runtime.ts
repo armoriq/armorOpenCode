@@ -108,12 +108,12 @@ export class Runtime {
     });
     const note = (outcome: unknown) => this.posture.note(this.credentials.current(), outcome);
     this.policy = createPolicySource(path.join(DATA_DIR, "policy.json"), log);
-    this.org = createOrgMode(path.join(DATA_DIR, "org-mode.json"), log);
+    this.org = createOrgMode(path.join(DATA_DIR, "org-mode.json"), log, undefined, (login, outcome) => this.posture.note(login, outcome));
     this.bundle = createPolicyBundle({ log, login: () => this.login(), dataDir: DATA_DIR, enabled: V2_ENABLED, report: note });
     this.sessions = createSessionStore(path.join(DATA_DIR, "sessions"), () => this.mode());
     const login = () => this.login();
     this.audit = createAuditPump({ dataDir: DATA_DIR, login, savedLogins, log, report: (login, outcome) => this.posture.note(login, outcome) });
-    this.usage = createUsagePump({ dataDir: DATA_DIR, login, log });
+    this.usage = createUsagePump({ dataDir: DATA_DIR, login, log, report: (login, outcome) => this.posture.note(login, outcome) });
     this.traces = createTracePump({ login, log });
     this.keeper = createKeeper({ dataDir: DATA_DIR, sessions: this.sessions, login, posture: this.posture, log });
     this.builtin = { armoriqDir: ARMORIQ_DIR, ownTools: new Set(OWN_TOOL_NAMES), shadowedTools: this.shadowedTools };
