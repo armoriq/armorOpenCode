@@ -94,7 +94,7 @@ test("/armor status says only reads run while the bundle is not loaded", async (
   const { handleArmorCommand } = await import("../src/commands/armor.ts");
   const { rt } = await runtime(login);
   rt.setBundle(null);
-  expect(handleArmorCommand("/armor status", sid, rt)).toContain("Workspace policy (v2): not loaded, so only read calls run");
+  expect(await handleArmorCommand("/armor status", sid, rt)).toContain("Workspace policy (v2): not loaded, so only read calls run");
 });
 
 test("a bundle 401 keeps the developer signed in and blocks non-read calls", async () => {

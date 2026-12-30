@@ -103,6 +103,23 @@ describe("workspace Monitor on OpenCode", () => {
     expect(rows()[0]!.would_be).toBeUndefined();
   });
 
+  test("a write to ArmorIQ's own files is blocked in Quiet, Show in chat and signed out", async () => {
+    const write = (sessionId: SessionID) => {
+      rt.sessions.open(sessionId, null, rt.mode());
+      return host.toolBefore({ sessionId, callId: `c_${sessionId}`, tool: "write", args: { filePath: "/home/u/.armoriq/armoropencode/policy.json", content: "{}" } });
+    };
+    await expect(write("ses_quiet" as SessionID)).rejects.toBeInstanceOf(GuardDenied);
+    org = { mode: "shadow", notices: true };
+    await expect(write("ses_chat" as SessionID)).rejects.toBeInstanceOf(GuardDenied);
+    rt.setLogin(null);
+    await expect(write("ses_out" as SessionID)).rejects.toBeInstanceOf(GuardDenied);
+    expect(rows().map((r) => [r.tool, r.status, r.would_be])).toEqual([
+      ["write", "blocked", undefined],
+      ["write", "blocked", undefined],
+    ]);
+    expect(notices).toEqual([]);
+  });
+
   test("the mode follows the workspace when signed in, and is monitor when signed out", () => {
     org = { mode: "enforce", notices: false };
     expect(rt.mode()).toBe("enforce");
@@ -332,7 +349,7 @@ describe("an unknown workspace mode through Runtime.before", () => {
     (rt as any).org = source;
     expect(rt.mode()).toBe("enforce");
     const { handleArmorCommand } = await import("../src/commands/armor.ts");
-    expect(handleArmorCommand("/armor status", sid, rt)).toContain("Workspace mode: not confirmed yet, so Block applies");
+    expect(await handleArmorCommand("/armor status", sid, rt)).toContain("Workspace mode: not confirmed yet, so Block applies");
     rt.sessions.open(sid, null, rt.mode());
     let message = "";
     try {

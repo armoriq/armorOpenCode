@@ -168,13 +168,14 @@ export class Runtime {
     if (login && !orgMonitor && decision.kind === "hold" && decision.approvable) decision = await this.resolveV2Hold(login, call, decision, v2?.enforced?.reviewTool);
     this.traces.record({ kind: "decision", call, decision, at: now });
 
-    if (orgMonitor && decision.kind !== "allow" && this.org.current(login).notices) this.notice(call.sessionId, monitorNote(decision));
+    const ownFiles = decision.kind === "deny" && decision.code === "builtin_protected";
+    if (orgMonitor && !ownFiles && decision.kind !== "allow" && this.org.current(login).notices) this.notice(call.sessionId, monitorNote(decision));
     const refused = login ? null : this.credentials.refused();
     if (refused && (decision.kind === "hold" || (decision.kind === "allow" && capability !== "read"))) {
       decision = { kind: "deny", code: "login_required", reason: loginRequired(refused), ruleId: null };
     }
     const outage = decision.kind === "deny" && (decision.code === "backend_unreachable" || refused !== null);
-    if (decision.kind === "allow" || (session.mode === "monitor" && !outage)) {
+    if (decision.kind === "allow" || (session.mode === "monitor" && !outage && !ownFiles)) {
       if (decision.kind === "allow" && decision.stepIndex !== null) this.sessions.advance(call.sessionId, decision.stepIndex);
       this.pending.set(call.callId, { call, decision, at: now, capability, orgMonitor });
       deepFreeze(call.args);

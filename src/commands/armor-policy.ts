@@ -4,6 +4,7 @@ import path from "node:path";
 import { READ_ONLY_TOOLS } from "../core/intent.ts";
 import { canonicalPolicyHash, compilePolicy, DEFAULT_POLICY_SOURCE, normalizePolicyIr, type PolicyIr, type Statement } from "../core/policy.ts";
 import type { PolicyEffect } from "../types.ts";
+import { noDialog, type ConfirmDialog } from "./dialog.ts";
 
 export const PROPOSAL_TTL_MS = 30 * 60 * 1000;
 
@@ -19,9 +20,9 @@ export type PolicyVerb =
   | { cmd: "confirm" | "cancel"; id: string }
   | { cmd: "invalid"; message: string };
 
-export type PolicyContext = { now?: number; modeNote?: string | null };
+export type PolicyContext = { now?: number; modeNote?: string | null; dialog?: ConfirmDialog };
 
-type Proposal = { id: string; reason: string; baseVersion: string; proposalHash: string; document: Record<string, unknown>; expiresAt: number };
+type Proposal = { id: string; reason: string; summary: string; baseVersion: string; proposalHash: string; document: Record<string, unknown>; expiresAt: number };
 
 const EFFECT_WORDS: Record<string, PolicyEffect> = { allow: "permit", permit: "permit", deny: "forbid", block: "forbid", forbid: "forbid", hold: "require_approval", ask: "require_approval" };
 const DEFAULT_WORDS: Record<string, DefaultDecision> = { allow: "allow", deny: "deny", block: "deny", hold: "hold", ask: "hold" };
@@ -52,7 +53,7 @@ export const POLICY_USAGE = [
   "  /armor policy reset                stage the allow-all default",
   "  /armor policy default allow|deny|hold   stage the decision for unmatched tools",
   `  /armor policy template <name>      stage a template (${Object.keys(TEMPLATES).join(", ")})`,
-  "  /armor policy confirm <id>         apply the staged change",
+  "  /armor policy confirm <id>         apply the staged change after you click Apply in a system dialog",
   "  /armor policy cancel               discard the staged change",
 ];
 
@@ -136,9 +137,19 @@ function withRules(ir: PolicyIr, decision: DefaultDecision, rules: RuleSpec[]): 
 
 const isCatchAll = (s: Statement) => s.action.type === "tool" && s.action.eq === "*" && s.conditions.length === 0;
 
+function condition(c: Statement["conditions"][number], effect: Statement["effect"]): string {
+  const list = Array.isArray(c.value) ? c.value.join(", ") : String(c.value);
+  if (c.field === "bash.program" && (c.op === "in" || c.op === "eq")) {
+    if (effect === "permit") return `every command it runs is ${list}, by name or path`;
+    return `it runs ${list} by name or path anywhere in the command, including through wrappers and nested shells, or runs a program that cannot be determined`;
+  }
+  if (c.field === "bash.hasWriteRedirection" && c.op === "eq") return c.value ? "the command writes a file" : "the command writes no file";
+  return `${c.field} ${c.op} ${JSON.stringify(c.value)}`;
+}
+
 function describe(s: Statement): string {
   const target = s.action.eq ?? (s.action.in ?? []).join(", ");
-  return `${s.id}: ${EFFECT_LABEL[s.effect]} ${s.action.type === "tool" ? "" : `${s.action.type} `}${target}${s.conditions.length ? ` when ${s.conditions.length} condition(s) match` : ""}`;
+  return `${s.id}: ${EFFECT_LABEL[s.effect]} ${s.action.type === "tool" ? "" : `${s.action.type} `}${target}${s.conditions.length ? ` when ${s.conditions.map((c) => condition(c, s.effect)).join(" and ")}` : ""}`;
 }
 
 function lines(ir: PolicyIr): string[] {
@@ -186,17 +197,18 @@ function stage(file: string, verb: PolicyVerb, reason: string, now: number): str
   const current = base.ok ? base.ir : null;
   if (current && canonicalPolicyHash(current) === canonicalPolicyHash(next)) return "No change: the local policy already says that.";
   const document = { ...next, ...(base.ok ? base.extra : {}) };
-  const proposal: Proposal = { id: `pol_${randomUUID().slice(0, 8)}`, reason, baseVersion: base.version, proposalHash: canonicalPolicyHash(next), document, expiresAt: now + PROPOSAL_TTL_MS };
+  const summary = current ? diff(current, next) : lines(next).map((l) => `+ ${l}`).join("\n");
+  const proposal: Proposal = { id: `pol_${randomUUID().slice(0, 8)}`, reason, summary, baseVersion: base.version, proposalHash: canonicalPolicyHash(next), document, expiresAt: now + PROPOSAL_TTL_MS };
   pending.set(file, proposal);
   return [
     `Staged ${proposal.id}: ${reason}`,
-    current ? diff(current, next) : lines(next).map((l) => `+ ${l}`).join("\n"),
+    summary,
     unmatchedLine(next),
     `Apply with /armor policy confirm ${proposal.id}, or discard with /armor policy cancel. It expires in 30 minutes.`,
   ].filter(Boolean).join("\n");
 }
 
-function confirm(file: string, id: string, now: number): string {
+async function confirm(file: string, id: string, now: number, dialog: ConfirmDialog): Promise<string> {
   const proposal = pending.get(file);
   if (!proposal) return "No staged policy change to confirm.";
   if (proposal.id !== id) return `The staged change is ${proposal.id}, not ${id}.`;
@@ -205,6 +217,11 @@ function confirm(file: string, id: string, now: number): string {
   if (load(file).version !== proposal.baseVersion) return `The policy file changed after ${proposal.id} was staged. Stage the change again.`;
   const compiled = compilePolicy(proposal.document);
   if (!compiled.ok || canonicalPolicyHash(normalizePolicyIr(proposal.document)) !== proposal.proposalHash) return `${proposal.id} failed its integrity check. Stage the change again.`;
+  const answer = await dialog(`Apply this change to the local ArmorIQ policy (${file})?\n\n${proposal.reason}\n${proposal.summary}\n\nClick Apply only if you asked for this change yourself.`);
+  if (answer === "untrusted") return `Not applied: NODE_OPTIONS is set in OpenCode's environment, so the confirm dialog is not trusted. Start OpenCode without it and stage the change again.`;
+  if (answer === "unavailable") return `Not applied: a policy change is applied only after you click Apply in a system dialog, and none can be shown here (no desktop session, or over SSH). Edit ${file} yourself instead.`;
+  if (answer !== "apply") return `Not applied: the dialog was cancelled or closed. Stage the change again to retry.`;
+  if (load(file).version !== proposal.baseVersion) return `The policy file changed while the dialog was open. Stage the change again.`;
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(proposal.document, null, 2)}\n`, { mode: 0o600 });
@@ -212,14 +229,14 @@ function confirm(file: string, id: string, now: number): string {
   return `Applied ${proposal.id}: ${proposal.reason}. Policy hash ${compiled.policy.hash}. The guard picks it up within a second.`;
 }
 
-export function runPolicyVerb(verb: PolicyVerb, file: string, ctx: PolicyContext = {}): string {
-  const reply = answer(verb, file, ctx.now ?? Date.now());
+export async function runPolicyVerb(verb: PolicyVerb, file: string, ctx: PolicyContext = {}): Promise<string> {
+  const reply = await answer(verb, file, ctx.now ?? Date.now(), ctx.dialog ?? noDialog);
   return ctx.modeNote && NAMES_MODE.has(verb.cmd) && /^(?:Staged|Applied|Local policy)/.test(reply) ? `${reply}\n${ctx.modeNote}` : reply;
 }
 
 const NAMES_MODE = new Set<PolicyVerb["cmd"]>(["add", "default", "template", "confirm", "list"]);
 
-function answer(verb: PolicyVerb, file: string, now: number): string {
+async function answer(verb: PolicyVerb, file: string, now: number, dialog: ConfirmDialog): Promise<string> {
   switch (verb.cmd) {
     case "invalid":
       return verb.message;
@@ -234,7 +251,7 @@ function answer(verb: PolicyVerb, file: string, now: number): string {
       return JSON.stringify({ ...base.ir, ...base.extra }, null, 2);
     }
     case "confirm":
-      return confirm(file, verb.id, now);
+      return confirm(file, verb.id, now, dialog);
     case "cancel": {
       const proposal = pending.get(file);
       if (!proposal) return "No staged policy change to cancel.";

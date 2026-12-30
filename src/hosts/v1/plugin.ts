@@ -65,7 +65,7 @@ export const ArmorOpenCode: Plugin = async (input, options) => {
     // then the throw cancels the command before OpenCode prompts. The TUI does not surface command errors.
     "command.execute.before": async (i) => {
       if (i.command !== ARMOR_COMMAND) return;
-      const reply = host.armorCommand(sid(i.sessionID), i.arguments);
+      const reply = await host.armorCommand(sid(i.sessionID), i.arguments);
       await input.client.session
         .prompt({ path: { id: i.sessionID }, body: { noReply: true, parts: [{ type: "text", text: reply, ignored: true }] } })
         .catch((error: unknown) => log.warn("armor command reply failed", { error: String(error) }));
