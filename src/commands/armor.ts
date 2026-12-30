@@ -27,8 +27,17 @@ export function handleArmorCommand(text: string, sessionId: string, rt: Runtime)
   if (command === "status" && args.length === 0) return status(rt, id);
   if (command !== "policy") return USAGE;
   const verb = parsePolicyVerb(args);
-  if (verb) return runPolicyVerb(verb, POLICY_FILE);
+  if (verb) return runPolicyVerb(verb, POLICY_FILE, { modeNote: modeNote(rt) });
   return args.length > 1 ? USAGE : policyRead(rt, id, args[0]);
+}
+
+export function modeNote(rt: Runtime): string | null {
+  if (rt.mode() === "enforce") return null;
+  const login = rt.login();
+  if (!login) return "You are not signed in, so the local policy is only logged and blocks nothing. Sign in to enforce it.";
+  const name = rt.org.current(login).notices ? "Show in chat" : "Quiet";
+  const effect = name === "Quiet" ? "only logged" : "shown in chat";
+  return `This workspace is in ${name}, so a rule here is ${effect} and blocks nothing. Set Tool calls in the chat to Block on the Monitor page of ArmorIQ Tools to enforce it.`;
 }
 
 function status(rt: Runtime, id: SessionID): string {
