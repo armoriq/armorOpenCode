@@ -222,14 +222,14 @@ export class Runtime {
     const { approvable, ...held } = hold;
     const signed = this.sessions.root(call.sessionId).plan?.steps.find((s) => s.tool === call.tool)?.signedAs;
     const review = hold.ruleId === MCP_REVIEW_RULE;
-    const unpinned = !signed || signed.mcp === AGENT_ID;
     const policy = hold.policy ? { policy: hold.policy } : {};
-    if (review && !reviewTool && unpinned) return { ...held, reason: `${hold.reason}; the MCP tool identity is ambiguous` };
-    if (review && reviewTool && signed?.mcp === AGENT_ID) {
+    if (review && !reviewTool) return { ...held, reason: `${hold.reason}; the MCP tool identity is ambiguous` };
+    if (review && reviewTool && signed && (signed.mcp !== reviewTool.server || signed.tool !== reviewTool.name)) {
+      const as = signed.mcp === AGENT_ID ? "an OpenCode tool" : `tool ${signed.tool} of server ${signed.mcp}`;
       return {
         kind: "deny",
         code: "intent_plan_missing",
-        reason: `${hold.reason}, but the plan signed this step as an OpenCode tool before the workspace named its MCP server (${reviewTool.server}). Call register_intent_plan again so the step is signed under that server, then retry`,
+        reason: `${hold.reason}, but the plan signed this step as ${as}, and the workspace now names tool ${reviewTool.name} of server ${reviewTool.server}. Call register_intent_plan again so the step is signed under that server, then retry`,
         ruleId: hold.ruleId,
         ...policy,
       };
