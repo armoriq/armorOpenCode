@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { startStandIn, type StandIn } from "@armoriq/sdk-next/plugin/testing";
+import { startStandIn, type StandIn } from "@armoriq/sdk/plugin/testing";
 import { hostFor, type ArmorHost } from "../src/host.ts";
 import { readyEdge } from "../src/io/edge.ts";
 import { GuardDenied, Runtime } from "../src/runtime.ts";

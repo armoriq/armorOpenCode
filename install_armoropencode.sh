@@ -45,7 +45,7 @@ set -euo pipefail
 
 PACKAGE="@armoriq/armoropencode"
 PRODUCT="armoropencode"
-SDK_SPEC="@armoriq/sdk@^0.8.24"
+SDK_SPEC="@armoriq/sdk@^1.1.1"
 MIN_OPENCODE_MINOR=18
 DEFAULT_BACKEND="https://api.armoriq.ai"
 
@@ -711,8 +711,8 @@ choose_backend() {
     # the dashboard stays empty with nothing said about it.
     if [[ -n "${found}" ]] && is_staging_backend "${found}"; then
       BACKEND="${DEFAULT_BACKEND}"
-      warn "this install reported to ${found}, which the ArmorIQ console does not read"
-      info "moving it to ${DEFAULT_BACKEND}; set ARMORIQ_BACKEND_URL=${found} to stay on staging"
+      warn "switched this install from staging (${found}) to production (${DEFAULT_BACKEND}), which the ArmorIQ console reads"
+      info "to stay on staging, run the dev installer instead: curl -fsSL https://armoriq.ai/install_armoropencode_dev.sh | bash"
     elif [[ -n "${found}" ]]; then
       info "keeping the installed backend ${found} (set ARMORIQ_BACKEND_URL to change it)"
     fi

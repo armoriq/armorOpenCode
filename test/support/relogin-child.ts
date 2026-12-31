@@ -1,5 +1,5 @@
-import { saveLoginProfile } from "@armoriq/sdk/dist/credentials.js";
-import { startStandIn } from "@armoriq/sdk-next/plugin/testing";
+import { saveLoginProfile } from "@armoriq/sdk";
+import { startStandIn } from "@armoriq/sdk/plugin/testing";
 import { row, until } from "../io/helpers/stub.ts";
 
 const standIn = await startStandIn();

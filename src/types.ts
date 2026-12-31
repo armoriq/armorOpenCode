@@ -76,6 +76,7 @@ export type ActiveToken = {
   jwt: string;
   expiresAt: number;
   deniedTools: ReadonlySet<string>;
+  loginTag?: string;
 };
 
 export type Token = ActiveToken | { status: "pending" };

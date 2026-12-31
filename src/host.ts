@@ -34,7 +34,7 @@ export interface ArmorHost {
   // For hosts whose after hook also reports failures with the tool name; V1 reports them as tool_failed events.
   toolFailed(call: Pick<ToolCall, "callId" | "tool">, error: string): void;
   userPrompt(prompt: { sessionId: SessionID; messageId: string; text: string }): void;
-  systemDirective(sessionId: SessionID): string | null;
+  systemDirective(sessionId: SessionID): Promise<string | null>;
   armorCommand(sessionId: SessionID, args: string): string;
   event(event: HostEvent): void;
   // True once this instance's runtime opened the session: a prompt or tool call reached it here.
@@ -76,7 +76,10 @@ export function hostFor(rt: Runtime, log: Log, release: () => Promise<void> = as
       rt.userMessage(sessionId, messageId, text);
       if (handleArmorCommand(text, sessionId, rt) !== null) log.info("armor command", { sessionID: sessionId });
     },
-    systemDirective: () => (rt.mode() === "enforce" && INTENT_DIRECTIVE ? INTENT_DIRECTIVE : null),
+    async systemDirective(sessionId) {
+      await rt.orgSettled(sessionId);
+      return rt.mode() === "enforce" && INTENT_DIRECTIVE ? INTENT_DIRECTIVE : null;
+    },
     armorCommand: (sessionId, args) => handleArmorCommand(`/armor ${args}`, sessionId, rt) ?? "",
     event(e) {
       switch (e.kind) {

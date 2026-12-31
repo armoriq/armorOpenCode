@@ -52,9 +52,9 @@ function fakeContext(records: Record<string, { parentID?: string; title?: string
     tools,
     lookups,
     prompt: (sessionID: string, messageID: string, text: string) => hooks.prompt[0]!({ sessionID, messageID, prompt: { text } }),
-    context: (sessionID: string) => {
+    context: async (sessionID: string) => {
       const e: ContextEvent = { sessionID, system: [{ type: "text", text: "base" }], messages: [] };
-      void hooks.context[0]!(e);
+      await hooks.context[0]!(e);
       return e.system.map((p) => p.text);
     },
     run: (tool: string, input: unknown, sessionID: string, id: string) =>
@@ -94,7 +94,7 @@ describe("V2 intent module", () => {
   test("a prompt opens the session as a root and the directive is added while enforcing", async () => {
     await oc.prompt(PARENT, PARENT_PROMPT, "Use the subagent tool to read notes.txt");
     expect(rt.sessions.get(sid(PARENT)).parentId).toBeNull();
-    expect(oc.context(PARENT)).toEqual(["base", V2_INTENT_DIRECTIVE]);
+    expect(await oc.context(PARENT)).toEqual(["base", V2_INTENT_DIRECTIVE]);
   });
 
   test("a plan written with V2 tool names mints a token and checks against translated calls", async () => {
@@ -129,7 +129,7 @@ describe("V2 intent module", () => {
   test("no directive while monitoring", async () => {
     rt.setLogin(null);
     try {
-      expect(oc.context(PARENT)).toEqual(["base"]);
+      expect(await oc.context(PARENT)).toEqual(["base"]);
     } finally {
       rt.setLogin(stub.login());
     }

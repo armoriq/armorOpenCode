@@ -1,6 +1,6 @@
 import { parsePlan } from "../core/intent.ts";
 import type { Runtime } from "../runtime.ts";
-import { NOT_HELD } from "../state/keeper.ts";
+import { LOGIN_CHANGED, NOT_HELD } from "../state/keeper.ts";
 import type { ActiveToken, AuditRow, Login, Plan, Session, SessionID } from "../types.ts";
 
 export const OWN_TOOL_NAMES: readonly string[] = ["register_intent_plan", "policy_read", "trust_reanchor", "trust_revoke"];
@@ -114,6 +114,10 @@ async function mintPlan(rt: Runtime, login: Login, session: Session, draft: Omit
     await rt.keeper.revoke(login, session.id, "ArmorIQ refused the plan");
     rt.sessions.clearPlan(session.id);
     return `Plan not registered: ArmorIQ refused this plan (${registered.reason}), so no intent token was issued and side-effecting calls stay blocked. Correct the plan and call register_intent_plan again.`;
+  }
+  if (registered.kind === "pending" && registered.reason === LOGIN_CHANGED) {
+    rt.sessions.clearPlan(session.id);
+    return "Plan not registered: the ArmorIQ login changed while its intent token was being issued, so this session now has no plan and side-effecting calls stay blocked. Call register_intent_plan again with the same plan.";
   }
   if (registered.kind === "pending") {
     const why = registered.reason ? ` (${registered.reason})` : "";

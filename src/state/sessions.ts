@@ -35,7 +35,7 @@ type Snapshot = {
   currentMessageId: string | null;
 };
 
-type SnapshotToken = { status: "active"; jwt: string; expiresAt: number; deniedTools: string[] } | { status: "pending" };
+type SnapshotToken = { status: "active"; jwt: string; expiresAt: number; deniedTools: string[]; loginTag?: string } | { status: "pending" };
 
 // In-memory owner of all session state; per-session snapshot files written in the background.
 export function createSessionStore(dir: string, defaultMode: () => Mode): SessionStore {
@@ -209,7 +209,7 @@ function toSnapshot(s: Session): Snapshot {
       t === null
         ? null
         : t.status === "active"
-          ? { status: "active", jwt: t.jwt, expiresAt: t.expiresAt, deniedTools: [...t.deniedTools] }
+          ? { status: "active", jwt: t.jwt, expiresAt: t.expiresAt, deniedTools: [...t.deniedTools], ...(t.loginTag && { loginTag: t.loginTag }) }
           : t,
     stepCursor: s.stepCursor,
     revisionsThisMessage: s.revisionsThisMessage,
@@ -240,7 +240,7 @@ function fromSnapshotToken(t: SnapshotToken): Token {
 function sameToken(a: Token | null, b: Token | null): boolean {
   if (a === null || b === null) return a === b;
   if (a.status !== "active" || b.status !== "active") return a.status === b.status;
-  return a.jwt === b.jwt && a.expiresAt === b.expiresAt && a.deniedTools.size === b.deniedTools.size && [...a.deniedTools].every((t) => b.deniedTools.has(t));
+  return a.jwt === b.jwt && a.loginTag === b.loginTag && a.expiresAt === b.expiresAt && a.deniedTools.size === b.deniedTools.size && [...a.deniedTools].every((t) => b.deniedTools.has(t));
 }
 
 // Runs once at setup, so synchronous reads stay off the tool-call path.
@@ -315,5 +315,11 @@ function isSnapshotToken(t: unknown): t is SnapshotToken {
   if (!t || typeof t !== "object") return false;
   const x = t as SnapshotToken;
   if (x.status === "pending") return true;
-  return x.status === "active" && typeof x.jwt === "string" && typeof x.expiresAt === "number" && Array.isArray(x.deniedTools);
+  return (
+    x.status === "active" &&
+    typeof x.jwt === "string" &&
+    typeof x.expiresAt === "number" &&
+    Array.isArray(x.deniedTools) &&
+    (x.loginTag === undefined || typeof x.loginTag === "string")
+  );
 }

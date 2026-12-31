@@ -1,4 +1,4 @@
-import type { UsageCallResult } from "@armoriq/sdk-next/plugin";
+import type { UsageCallResult } from "@armoriq/sdk/plugin";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";

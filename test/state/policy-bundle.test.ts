@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { startStandIn, type StandIn } from "@armoriq/sdk-next/plugin/testing";
+import { startStandIn, type StandIn } from "@armoriq/sdk/plugin/testing";
 import { createPolicyBundle, type PolicyBundle } from "../../src/state/policy-bundle.ts";
 import type { Login } from "../../src/types.ts";
 import { login as loginFor, memoryLog, scratch, until } from "../io/helpers/stub.ts";

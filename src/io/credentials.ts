@@ -1,4 +1,4 @@
-import { getCredentialsPath, getProfile, loadLoginContext, profileNames } from "@armoriq/sdk/dist/credentials.js";
+import { loadLoginContext } from "@armoriq/sdk/plugin";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -10,6 +10,8 @@ import { loginCommand } from "../reach/login.ts";
 export const PRODUCT = "armoropencode";
 export const CLIENT = { product: PRODUCT, version: pkg.version };
 export const DEFAULT_BACKEND = "https://api.armoriq.ai";
+
+const getCredentialsPath = () => join(homedir(), ".armoriq", "credentials.json");
 const RELOAD_DEBOUNCE_MS = 100;
 const DIR_POLL_MS = 10_000;
 
@@ -67,11 +69,14 @@ export function readLogin(env: Env, configuredBackend?: string): Login | null {
 
 export function savedLogins(env: Env = process.env): Login[] {
   try {
-    const device = deviceIdentity(env, dirname(getCredentialsPath()));
-    return profileNames().flatMap((name) => {
-      const p = getProfile(name);
-      return p ? [{ backend: trimTrailingSlashes(p.backend), apiKey: p.apiKey, userId: p.userId, orgId: p.orgId, email: p.email, ...device }] : [];
-    });
+    const file = getCredentialsPath();
+    const device = deviceIdentity(env, dirname(file));
+    const doc = JSON.parse(readFileSync(file, "utf8")) as { profiles?: Record<string, Partial<Record<"backend" | "apiKey" | "userId" | "orgId" | "email", unknown>>> };
+    return Object.entries(doc.profiles ?? {}).flatMap(([name, p]) =>
+      name.startsWith(`${PRODUCT}@`) && typeof p.backend === "string" && typeof p.apiKey === "string" && p.apiKey
+        ? [{ backend: trimTrailingSlashes(p.backend), apiKey: p.apiKey, userId: String(p.userId ?? ""), orgId: String(p.orgId ?? ""), email: String(p.email ?? ""), ...device }]
+        : [],
+    );
   } catch {
     return [];
   }
@@ -80,7 +85,7 @@ export function savedLogins(env: Env = process.env): Login[] {
 // SDK loadLoginContext + ~/.armoriq/device-id, read at setup and on file change; current() never touches disk.
 export function createCredentials(
   log: Log,
-  opts: { env?: Env; dataDir?: string; backend?: string; pollMs?: number } = {},
+  opts: { env?: Env; dataDir?: string; backend?: string; pollMs?: number; onChange?: () => void } = {},
 ): Credentials {
   const env = opts.env ?? process.env;
   const dataDir = opts.dataDir ?? join(env.ARMORIQ_HOME ?? join(homedir(), ".armoriq"), PRODUCT);
@@ -104,8 +109,10 @@ export function createCredentials(
     clearTimeout(debounce);
     debounce = setTimeout(() => {
       const next = load();
-      if (next?.apiKey !== login?.apiKey || next?.userId !== login?.userId) log.info("credentials changed", { loggedIn: next !== null });
+      const changed = next?.apiKey !== login?.apiKey || next?.userId !== login?.userId;
+      if (changed) log.info("credentials changed", { loggedIn: next !== null });
       login = next;
+      if (changed) opts.onChange?.();
     }, RELOAD_DEBOUNCE_MS);
     debounce.unref?.();
   }

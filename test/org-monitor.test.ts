@@ -2,12 +2,12 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { startStandIn } from "@armoriq/sdk-next/plugin/testing";
+import { startStandIn } from "@armoriq/sdk/plugin/testing";
 import { hostFor, type ArmorHost } from "../src/host.ts";
 import { GuardDenied, Runtime } from "../src/runtime.ts";
 import { createOrgMode, type OrgMode } from "../src/state/org-mode.ts";
 import { createSessionStore } from "../src/state/sessions.ts";
-import { OWN_TOOL_NAMES } from "../src/tools/intent.ts";
+import { INTENT_DIRECTIVE, OWN_TOOL_NAMES } from "../src/tools/intent.ts";
 import type { CompiledPolicy, Login, SessionID } from "../src/types.ts";
 import { fakeRuntime, startStubBackend, type FakeRuntime } from "./support/intent-harness.ts";
 import { agentWith, entry } from "./support/v2-docs.ts";
@@ -39,6 +39,7 @@ beforeEach(async () => {
   });
   delete r.mode;
   delete r.onNotice;
+  delete r.orgSettled;
   r.sessions = createSessionStore(mkdtempSync(path.join(tmpdir(), "aoc-monitor-")), () => r.mode());
   rt = r;
   rt.setBundle(agentWith([entry("Floor", "org", "active", { bash: "block" }), entry("No writes", "agent", "active", { write: "hold" })]));
@@ -114,6 +115,13 @@ describe("workspace Monitor on OpenCode", () => {
     }
     rt.setLogin(null);
     expect(rt.mode()).toBe("monitor");
+  });
+
+  test("after a switch from Quiet to Block, the first turn's directive waits for the workspace answer", async () => {
+    Object.assign(rt.org, { refresh: () => Bun.sleep(20).then(() => void (org = { mode: "enforce", notices: false })) });
+    host.event({ kind: "session_created", sessionId: sid, parentId: null });
+    expect(rt.mode()).toBe("monitor");
+    expect(await host.systemDirective(sid)).toBe(INTENT_DIRECTIVE);
   });
 });
 

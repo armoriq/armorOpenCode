@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { startStandIn, type StandInAnswer } from "@armoriq/sdk-next/plugin/testing";
+import { startStandIn, type StandInAnswer } from "@armoriq/sdk/plugin/testing";
 import type { Login, TokenUsageEntry } from "../../src/types.ts";
 
 // Mirrors conmap-auto dev src/dashboard/usage-stream.store.ts: generation fence, batch receipts, per-hour revisions.

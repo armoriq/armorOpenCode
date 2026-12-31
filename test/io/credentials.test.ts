@@ -7,8 +7,8 @@ import { scratch } from "./helpers/stub.ts";
 const CHILD = join(import.meta.dir, "./helpers/credentials-child.ts");
 const BACKEND = "http://127.0.0.1:3917";
 
-async function run(mode: string, home: string, env: Record<string, string> = {}, profile?: object): Promise<any[]> {
-  const proc = Bun.spawn([process.execPath, CHILD, mode, ...(profile ? [JSON.stringify(profile)] : [])], {
+async function run(mode: string, home: string, env: Record<string, string> = {}, ...profiles: object[]): Promise<any[]> {
+  const proc = Bun.spawn([process.execPath, CHILD, mode, ...profiles.map((p) => JSON.stringify(p))], {
     env: { PATH: process.env.PATH ?? "", HOME: home, ARMORIQ_BACKEND_URL: BACKEND, TEST_DATA_DIR: join(home, "data"), ...env },
     stdout: "pipe",
     stderr: "inherit",
@@ -92,9 +92,18 @@ describe("credentials", () => {
   test("a login made while running is picked up without a restart", async () => {
     const home = scratch();
     armoriqDir(home);
-    const [before, after] = await run("watch", home);
+    const [before, after, changes] = await run("watch", home);
     expect(before).toBeNull();
     expect(after).toMatchObject({ apiKey: "ak_live_after_login", userId: "user-new", email: "new@example.com" });
+    expect(changes).toBe(1);
+  });
+
+  test("savedLogins lists every saved profile, so an earlier login's token can still be revoked", async () => {
+    const home = scratch();
+    const other = "http://127.0.0.1:3918";
+    const [, saved] = await run("saved", home, {}, profile({ apiKey: "ak_live_v2" }), profile({ apiKey: "ak_live_other", backend: other }));
+    expect(saved).toEqual(expect.arrayContaining([[BACKEND, "ak_live_v2"], [other, "ak_live_other"]]));
+    expect(saved).toHaveLength(2);
   });
 
   test("a login made after the ArmorIQ directory was deleted and recreated is picked up", async () => {
