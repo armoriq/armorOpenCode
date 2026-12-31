@@ -29,7 +29,7 @@ rt.audit.retryNow();
 await Bun.sleep(300);
 const out = {
   login: rt.login()?.apiKey ?? null,
-  refused: rt.credentials.refused()?.apiKey ?? null,
+  refused: rt.refused()?.apiKey ?? null,
   rejectedRetries: audits().filter((r) => keyOf(r) === "ak_live_revoked").length - rejectedBefore,
 };
 await rt.close();

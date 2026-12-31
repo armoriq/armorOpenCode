@@ -48,13 +48,11 @@ if (mode === "relogin") {
   creds.markRelogin("relogin_required");
   out.push(readdirSync(process.env.TEST_DATA_DIR!));
 }
-if (mode === "signed-out") {
-  creds.markSignedOut("audit batch returned 401");
-  out.push(creds.current());
-  out.push(creds.refused());
-  login();
-  await loggedIn();
-  out.push(creds.refused());
+if (mode === "relogin-target") {
+  creds.markRelogin("relogin_required", { ...creds.current()!, apiKey: "ak_live_earlier" });
+  out.push(readdirSync(process.env.TEST_DATA_DIR!));
+  creds.markRelogin("relogin_required");
+  out.push(readdirSync(process.env.TEST_DATA_DIR!));
 }
 creds.stop();
 console.log(JSON.stringify(out));

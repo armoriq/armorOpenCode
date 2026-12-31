@@ -112,14 +112,12 @@ describe("credentials", () => {
     expect(files[0]).toMatch(/^relogin-required-[0-9a-f]{16}$/);
   });
 
-  test("a 401 signs out to local-only until a new key is saved", async () => {
+  test("markRelogin for another login marks that login, not the current one", async () => {
     const home = scratch();
-    armoriqDir(home);
-    const [before, signedOut, refused, after, refusedAfter] = await run("signed-out", home, {}, profile({ apiKey: "ak_live_v2" }));
-    expect(before).toMatchObject({ apiKey: "ak_live_v2" });
-    expect(signedOut).toBeNull();
-    expect(refused).toMatchObject({ apiKey: "ak_live_v2" });
-    expect(refusedAfter).toBeNull();
-    expect(after).toMatchObject({ apiKey: "ak_live_after_login" });
+    const [, target, both] = await run("relogin-target", home, {}, profile({ apiKey: "ak_live_v2" }));
+    expect(target).toHaveLength(1);
+    expect(both).toHaveLength(2);
+    expect(both).toContain(target[0]);
   });
+
 });

@@ -1,11 +1,10 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { BundleAgent } from "../core/v2-decision.ts";
-import { BUNDLE_AGENT } from "../io/backend-health.ts";
 import { plugin, readyEdge } from "../io/edge.ts";
 import type { Log, Login } from "../types.ts";
 
-export { BUNDLE_AGENT };
+export const BUNDLE_AGENT = "armoropencode";
 export const REVALIDATE_MS = 30_000;
 const HOOK_WAIT_MS = 2_500;
 
@@ -16,6 +15,7 @@ export type BundleView =
 export interface PolicyBundle {
   current(login: Login): Promise<BundleView>;
   view(login: Login): BundleView;
+  peek(login: Login): BundleView;
   stop(): void;
 }
 
@@ -32,7 +32,7 @@ export function createPolicyBundle(deps: {
   clock?: () => number;
 }): PolicyBundle {
   const stores = new Map<string, Store>();
-  const inflight = new Map<string, Promise<void>>();
+  const inflight = new Map<string, { done: Promise<void>; budget: "hook" | "background" }>();
   let failing = false;
   const unpublished = new Map<string, number>();
   let unreadable = false;
@@ -89,7 +89,7 @@ export function createPolicyBundle(deps: {
   function revalidate(login: Login, store: Store, budget: "hook" | "background"): Promise<void> {
     const key = readyEdge(login)!.loginTag;
     const running = inflight.get(key);
-    if (running) return running;
+    if (running) return budget === "hook" && running.budget === "background" ? atMost(running.done, HOOK_WAIT_MS) : running.done;
     const done = store
       .revalidate(BUNDLE_AGENT, budget)
       .then(
@@ -113,7 +113,7 @@ export function createPolicyBundle(deps: {
         },
       )
       .finally(() => inflight.delete(key));
-    inflight.set(key, done);
+    inflight.set(key, { done, budget });
     return done;
   }
 
@@ -152,10 +152,16 @@ export function createPolicyBundle(deps: {
     async current(login) {
       const store = storeFor(login);
       const read = store && readOf(login, store);
-      if (store && read && store.shouldFetchInHook(read)) await atMost(revalidate(login, store, "hook"), HOOK_WAIT_MS);
+      if (store && read && store.shouldFetchInHook(read)) await revalidate(login, store, "hook");
       return viewOf(login);
     },
     view: viewOf,
+    peek(login) {
+      const store = storeFor(login);
+      const read = store && readOf(login, store);
+      if (store && read && store.shouldFetchInHook(read)) setTimeout(() => void revalidate(login, store, "hook"), 0);
+      return viewOf(login);
+    },
     stop: () => clearInterval(timer),
   };
 }

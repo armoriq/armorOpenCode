@@ -27,6 +27,8 @@ export type DenyCode =
   | "backend_unreachable"
   | "policy_bundle_unavailable"
   | "login_required"
+  | "client_outdated"
+  | "misconfigured"
   | "internal_error";
 
 // Which policy layer decided a call. Rides in the audit row's input.armoriq_policy, the shape every

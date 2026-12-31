@@ -114,11 +114,12 @@ export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()
     bundle: {
       current: async () => bundleView(),
       view: () => bundleView(),
+      peek: () => bundleView(),
       stop() {},
     },
     audit: { enqueue: (row: unknown) => void auditRows.push(row) },
-    credentials: { current: () => current, refused: () => null, markRelogin() {}, markSignedOut: (reason: string) => void signedOut.push(reason), stop() {} },
-    posture: { check: async () => "reachable", warm() {}, report() {}, seen: () => null },
+    credentials: { current: () => current, markRelogin() {}, stop() {} },
+    posture: { of: () => ({ kind: "ok" }), note() {}, noteLegacy() {} },
     shadowedTools: new Set<string>(),
     // These tests cover Block; workspace Monitor has its own (org-monitor.test.ts).
     org: { current: () => ({ mode: "enforce", notices: false }), known: () => true, refresh: async () => {} },
@@ -127,6 +128,7 @@ export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()
     onNotice: () => () => {},
     log,
     login: () => current,
+    refused: () => null,
     mode,
     auditRows,
     warnings,

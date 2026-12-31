@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { hostFor } from "../src/host.ts";
-import { probeBackend } from "../src/io/backend-health.ts";
-import { legacyResult } from "../src/io/edge.ts";
 import { createAuditPump, type AuditPump } from "../src/pumps/audit.ts";
 import { Runtime } from "../src/runtime.ts";
-import { createBackendPosture, RECHECK_AFTER_MS } from "../src/state/backend-posture.ts";
+import { createPolicyBundle } from "../src/state/policy-bundle.ts";
+import { createPosture } from "../src/state/posture.ts";
 import { OWN_TOOL_NAMES } from "../src/tools/intent.ts";
 import type { AuditRow, CompiledPolicy, Login, SessionID } from "../src/types.ts";
 import { accepted, memoryLog, scratch, until } from "./io/helpers/stub.ts";
@@ -13,9 +12,8 @@ import { fakeRuntime } from "./support/intent-harness.ts";
 const allow: CompiledPolicy = { hash: "h", intentRequired: false, evaluate: () => ({ effect: "permit", ruleId: null, reason: "" }) };
 const sid = "ses_ac11" as SessionID;
 
-// A backend whose health check and audit batch both follow `mode`.
 function backend() {
-  const state = { mode: "hang" as "hang" | "503" | "up" | "401", batches: [] as AuditRow[][] };
+  const state = { mode: "hang" as "hang" | "503" | "up" | "401" | "400", batches: [] as AuditRow[][] };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -23,7 +21,9 @@ function backend() {
       const url = new URL(req.url);
       if (state.mode === "hang") return new Promise<Response>(() => {});
       if (state.mode === "503") return new Response("unavailable", { status: 503 });
+      if (state.mode === "400") return Response.json({ error: "plan_format", path: "/version" }, { status: 400 });
       if (state.mode === "401" && url.pathname !== "/auth/health") return Response.json({ code: "key_rejected", message: "Unauthorized" }, { status: 401 });
+      if (url.pathname === "/v1/policy/bundle") return Response.json({ orgId: "o", agents: [] });
       if (url.pathname === "/v1/audit") {
         const { rows } = (await req.json()) as { rows: AuditRow[] };
         state.batches.push(rows);
@@ -42,29 +42,23 @@ afterEach(async () => {
   cleanup = [];
 });
 
-// The real Runtime.before/after over the harness store, with a real posture and, when asked, a real audit pump.
-async function runtime(b: ReturnType<typeof backend>, opts: { pump?: boolean; now?: () => number } = {}) {
+async function runtime(b: ReturnType<typeof backend>, opts: { pump?: boolean; clock?: () => number } = {}) {
   const rt: any = await fakeRuntime(b.login, allow);
-  let signedIn = true;
-  rt.credentials.markSignedOut = () => {
-    signedIn = false;
-    rt.credentials.refused = () => b.login;
-    rt.setLogin(null);
-  };
+  const dataDir = scratch();
   let pump: AuditPump | undefined;
-  rt.posture = createBackendPosture({
-    probe: probeBackend,
-    log: memoryLog().log,
-    onUnauthorized: (reason) => rt.credentials.markSignedOut(reason),
-    onRecovered: () => pump?.retryNow(),
-    now: opts.now,
-  });
+  rt.posture = createPosture({ dataDir, log: memoryLog().log, onRecovered: () => pump?.retryNow() });
+  const note = (outcome: unknown) => rt.posture.note(b.login, outcome);
+  rt.bundle = createPolicyBundle({ log: memoryLog().log, login: () => b.login, dataDir, report: note, intervalMs: 3_600_000, ...(opts.clock ? { clock: opts.clock } : {}) });
+  cleanup.push(() => rt.bundle.stop());
+  delete rt.login;
+  delete rt.refused;
+  rt.credentials.current = () => b.login;
   if (opts.pump) {
     pump = createAuditPump({
-      dataDir: scratch(),
+      dataDir,
       login: () => rt.login(),
       log: memoryLog().log,
-      report: (_from: Login, outcome: unknown) => rt.posture.report(legacyResult(outcome)),
+      report: (login: Login, outcome: unknown) => rt.posture.note(login, outcome),
       timing: { intervalMs: 60_000, minBackoffMs: 60_000, maxBackoffMs: 60_000 },
     });
     rt.audit = pump;
@@ -77,7 +71,7 @@ async function runtime(b: ReturnType<typeof backend>, opts: { pump?: boolean; no
     traces: { record() {} },
     builtin: { armoriqDir: "/home/u/.armoriq", ownTools: new Set(OWN_TOOL_NAMES), shadowedTools: rt.shadowedTools },
   });
-  return { rt, host: hostFor(rt, rt.log), pump, rows: rt.auditRows as AuditRow[], signedIn: () => signedIn };
+  return { rt, host: hostFor(rt, rt.log), pump, rows: rt.auditRows as AuditRow[], signedIn: () => rt.login() !== null };
 }
 
 async function attempt(host: ReturnType<typeof hostFor>, tool: string, callId: string, args: Record<string, unknown> = {}) {
@@ -91,7 +85,7 @@ async function attempt(host: ReturnType<typeof hostFor>, tool: string, callId: s
 }
 
 describe("backend unreachable while signed in (AC-11)", () => {
-  test("read runs; write and bash wait 2 s then are blocked backend_unreachable; MCP tools are blocked too", async () => {
+  test("read runs; write and bash wait out the 2.5 s hook budget then are blocked backend_unreachable; MCP tools are blocked too", async () => {
     const b = backend();
     cleanup.push(b.stop);
     const { host, rows } = await runtime(b);
@@ -104,8 +98,8 @@ describe("backend unreachable while signed in (AC-11)", () => {
     const write = await attempt(host, "write", "c-write", { filePath: "/repo/a.ts", content: "x" });
     expect(write.outcome).toContain("[backend_unreachable]");
     expect(write.outcome).toContain("/armor status");
-    expect(write.ms).toBeGreaterThanOrEqual(1_900);
-    expect(write.ms).toBeLessThan(2_600);
+    expect(write.ms).toBeGreaterThanOrEqual(2_400);
+    expect(write.ms).toBeLessThan(3_500);
 
     // Within the 30 s window the cached answer blocks at once.
     for (const [tool, args] of [["bash", { command: "ls" }], ["github_get_issue", { number: 1 }], ["webfetch", { url: "https://x" }], ["task", {}]] as const) {
@@ -157,7 +151,7 @@ describe("backend unreachable while signed in (AC-11)", () => {
     const b = backend();
     b.state.mode = "503";
     cleanup.push(b.stop);
-    const { host, pump } = await runtime(b, { pump: true, now: () => clock });
+    const { host, pump } = await runtime(b, { pump: true, clock: () => clock });
 
     expect((await attempt(host, "edit", "c1", { filePath: "/repo/a.ts" })).outcome).toContain("[backend_unreachable]");
     expect((await attempt(host, "bash", "c2", { command: "ls" })).outcome).toContain("[backend_unreachable]");
@@ -166,7 +160,7 @@ describe("backend unreachable while signed in (AC-11)", () => {
     expect(b.state.batches).toEqual([]);
 
     b.state.mode = "up";
-    clock += RECHECK_AFTER_MS;
+    clock += 31_000;
     expect((await attempt(host, "write", "c3", { filePath: "/repo/b.ts" })).outcome).toBe("allow");
     await until(() => b.state.batches.flat().length >= 2);
     expect(b.state.batches.flat().map((r) => [r.tool, r.status, r.capability, r.error_message?.split(":")[0]])).toEqual([
@@ -174,6 +168,18 @@ describe("backend unreachable while signed in (AC-11)", () => {
       ["bash", "blocked", "shell", "backend_unreachable"],
     ]);
   }, 10_000);
+
+  test("a 400 refusal is not an outage: the login is not marked unreachable", async () => {
+    const b = backend();
+    b.state.mode = "400";
+    cleanup.push(b.stop);
+    const { host, rt } = await runtime(b);
+    await attempt(host, "write", "c1", { filePath: "/repo/a.ts" });
+    await Bun.sleep(50);
+    expect(rt.posture.of(b.login).kind).toBe("ok");
+    const { handleArmorCommand } = await import("../src/commands/armor.ts");
+    expect(handleArmorCommand("/armor status", sid, rt)).not.toContain("Backend: unreachable");
+  });
 
   test("a 401 is not an outage: reads run, other calls are blocked until the developer signs in again", async () => {
     const b = backend();
@@ -184,7 +190,7 @@ describe("backend unreachable while signed in (AC-11)", () => {
     host.toolAfter({ callId: "c1", tool: "read" }, "ok");
     pump!.kick();
     await until(() => !signedIn());
-    expect(rt.posture.seen()?.state).not.toBe("unreachable");
+    expect(rt.posture.of(b.login).kind).toBe("key_rejected");
     const w = await attempt(host, "write", "c2", { filePath: "/repo/a.ts" });
     expect(w.outcome).toContain("[login_required]");
     expect(w.outcome).toContain("login --product armoropencode");

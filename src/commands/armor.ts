@@ -4,6 +4,7 @@ import { orgModeForced } from "../state/org-mode.ts";
 import { policyRead } from "../tools/intent.ts";
 import { bundlePolicies } from "../core/v2-decision.ts";
 import type { BundleView } from "../state/policy-bundle.ts";
+import type { Posture } from "../state/posture.ts";
 import type { SessionID } from "../types.ts";
 
 export const ARMOR_COMMAND = "armor";
@@ -27,14 +28,11 @@ function status(rt: Runtime, id: SessionID): string {
   const lines = [`ArmorIQ mode: ${rt.mode()}`, `Policy hash: ${rt.policy.current().hash}`];
   const login = rt.login();
   if (login && !orgModeForced() && !rt.org.known(login)) lines.push("Workspace mode: not confirmed yet, so Block applies");
-  const refused = login ? null : rt.credentials.refused();
+  const refused = login ? null : rt.refused();
   if (refused) lines.push(`Login: the saved API key was rejected, so only read calls run. Run \`${loginCommand(refused.backend)}\``);
   if (login) lines.push(bundleLine(rt.bundle.view(login)));
-  const seen = login ? rt.posture.seen() : null;
-  if (seen) {
-    const ago = Math.round((Date.now() - seen.at) / 1000);
-    lines.push(seen.state === "unreachable" ? `Backend: unreachable ${ago}s ago (${seen.reason}); only read calls run` : `Backend: reachable ${ago}s ago`);
-  }
+  const posture = login ? rt.posture.of(login) : null;
+  if (posture && posture.kind !== "ok" && posture.kind !== "signed_out") lines.push(postureLine(posture));
   if (!rt.sessions.has(id)) {
     lines.push("Plan: none registered");
     return lines.join("\n");
@@ -59,6 +57,23 @@ function status(rt: Runtime, id: SessionID): string {
     lines.push(`Token: ${left > 0 ? `expires ${new Date(t.expiresAt).toISOString()} (${left}s left)` : "expired"}`);
   }
   return lines.join("\n");
+}
+
+function postureLine(posture: Exclude<Posture, { kind: "ok" | "signed_out" }>): string {
+  switch (posture.kind) {
+    case "unreachable":
+      return `Backend: unreachable since ${new Date(posture.since).toISOString()}; only read calls run`;
+    case "relogin_required":
+      return "Backend: your ArmorIQ login expired; sign in again";
+    case "outdated":
+      return `Backend: this ArmorOpenCode is too old for ArmorIQ; only read calls run${posture.update ? `. ${posture.update}` : ""}`;
+    case "quota_exhausted":
+      return "Backend: the ArmorIQ organization is over quota";
+    case "misconfigured":
+      return `Backend: misconfigured (${posture.message})`;
+    case "key_rejected":
+      return "Backend: the saved API key was rejected";
+  }
 }
 
 function bundleLine(state: BundleView): string {
