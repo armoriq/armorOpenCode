@@ -23,5 +23,6 @@
     "isolatedModules": true,
     "resolveJsonModule": true
   },
-  "include": ["index.ts", "src/**/*.ts", "scripts/**/*.ts", "test/**/*.ts", "bench/**/*.ts"]
+  "include": ["index.ts", "src/**/*.ts", "scripts/**/*.ts", "test/**/*.ts", "bench/**/*.ts"],
+  "exclude": ["test/fence/spellings/**"]
 }

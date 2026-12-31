@@ -1,0 +1,107 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "ignorePatterns": ["test/fence/spellings/**"],
+  "overrides": [
+    {
+      "files": ["src/**/*.{ts,mts,cts,tsx,js,mjs,cjs,jsx}", "index.ts"],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          {"name": "fetch", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"name": "WebSocket", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"name": "EventSource", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"name": "XMLHttpRequest", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"name": "Bun", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."}
+        ],
+        "no-restricted-properties": [
+          "error",
+          {"property": "fetch", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"property": "WebSocket", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"property": "EventSource", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"property": "XMLHttpRequest", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"property": "Bun", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"property": "getBuiltinModule", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"object": "Bun", "property": "connect", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"object": "Bun", "property": "listen", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"object": "Bun", "property": "udpSocket", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."}
+        ],
+        "no-eval": "error",
+        "no-new-func": "error",
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {"name": "http", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "https", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "http2", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "tls", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "net", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "dgram", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "node:http", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "node:https", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "node:http2", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "node:tls", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "node:net", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "node:dgram", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "axios", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "undici", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "bun", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "dns", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "node:dns", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "dns/promises", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "node:dns/promises", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "_http_client", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "_http_agent", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "_tls_wrap", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "follow-redirects", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "https-proxy-agent", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "http-proxy-agent", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+              {"name": "agent-base", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."}
+            ],
+            "patterns": [
+              {
+                "group": ["axios/**", "undici/**", "follow-redirects/**", "https-proxy-agent/**", "http-proxy-agent/**", "agent-base/**"],
+                "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."
+              },
+              {
+                "group": ["@armoriq/sdk/dist", "@armoriq/sdk/dist/**", "**/@armoriq/sdk/dist", "**/@armoriq/sdk/dist/**"],
+                "message": "Import @armoriq/sdk or @armoriq/sdk/plugin, not its dist files."
+              },
+              {
+                "regex": "^(\\.\\./)+(scripts|bench|test)(/|$)",
+                "message": "src ships alone; it cannot import from scripts, bench or test."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/reach/ping.ts"],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          {"name": "WebSocket", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"name": "EventSource", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"name": "XMLHttpRequest", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"name": "Bun", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."}
+        ],
+        "no-restricted-properties": [
+          "error",
+          {"property": "WebSocket", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"property": "EventSource", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"property": "XMLHttpRequest", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"property": "Bun", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"property": "getBuiltinModule", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"object": "global", "property": "fetch", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"object": "self", "property": "fetch", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"object": "window", "property": "fetch", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"object": "Bun", "property": "fetch", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"object": "Bun", "property": "connect", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"object": "Bun", "property": "listen", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."},
+          {"object": "Bun", "property": "udpSocket", "message": "ArmorIQ calls go through @armoriq/sdk (edgeFor in src/io/edge.ts)."}
+        ]
+      }
+    }
+  ]
+}
