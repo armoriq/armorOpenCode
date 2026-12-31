@@ -179,8 +179,8 @@ type AuditRow = {                // CreateAuditLogDto, conmap-auto dev src/iap/d
   tool: string;
   input: Record<string, unknown>;    // sanitized: strings truncated to 2000, secrets redacted
   output?: Record<string, unknown>;  // always an object
-  status: 'success' | 'failed' | 'error' | 'blocked' | 'held';
-  error_message?: string;            // the DenyCode and reason for blocked and held rows
+  status: 'success' | 'failed' | 'error' | 'blocked';
+  error_message?: string;            // the DenyCode and reason for blocked rows
   duration_ms?: number;
   executed_at: string;
 };
@@ -217,7 +217,7 @@ ArmorCodex's `policy_update` and `policy_command` are not exposed. The model mus
 1. Parse the plan with ArmorClaude's lenient schema. Reject it if it names a tool the current policy forbids, so a plan only narrows.
 2. Mint through `/iap/sdk/token` with the plan attached (5 s timeout, 1 retry), then apply `denied_tools` and `held_tools` from `policy_validation`. A first registration takes about the same time as ArmorClaude's, which mints the same way. It is paid once per plan and runs inside a tool call the model is already waiting on.
 3. On success, store `plan` and `token` on the session and return. On 401, mark the session `account_revoked`. On 402, mark it `billing_blocked`. On a timeout or 5xx, return an error and leave any previous plan in place. Never mint from a tool call. That fallback is the ArmorCodex bypass that was reproduced.
-4. A revision of an existing plan calls `/iap/trust/reanchor` with a `reason` the model must supply. It is audited as a `held` row carrying the old and new plan hashes.
+4. A revision of an existing plan calls `/iap/trust/reanchor` with a `reason` the model must supply. The plugin sends no audit row for it; ArmorIQ records the re-anchor itself.
 5. Revisions are limited to a fixed number per user message (default 2). The counter resets in `chat.message`. The model can still recover from a mistaken plan, but it cannot loop on the drift hint.
 
 **Detection** (`core/decide.ts`), in order:
@@ -244,10 +244,10 @@ ArmorCodex's `policy_update` and `policy_command` are not exposed. The model mus
 | Allowed, in plan | `success` or `failed`, `step_index` from the plan | decision `allow` |
 | Drift | `blocked`, `step_index: -1`, `error_message: "intent_drift: <tool> not in plan"` | decision `block`, reason `intent_drift` |
 | No plan while enforcing | `blocked`, `intent_plan_missing` | same pattern |
-| Hold or `require_approval` | `held` | decision `hold` |
-| Plan revision | `held`, old and new plan hash | `reanchor` event |
+| Hold or `require_approval` | `blocked`, `error_message: "approval_required: <reason>"` | decision `hold` |
+| Plan revision | none; ArmorIQ records the re-anchor | `reanchor` event |
 
-The console's Runs view already shows `blocked` and `held` from the audit status. The backend currently marks a whole plan failed when it receives a `blocked` row. See Q2.
+ArmorIQ accepts only `success`, `failed`, `error` and `blocked` from a plugin, and it refuses a row with any other status. A `blocked` row does not mark the plan failed, so a held call stays usable after approval, but it keeps the plan from reaching `completed` (Q2). ArmorIQ writes its own `held` row when it files the approval request.
 
 ## 6. Hook map and latency budget
 
@@ -343,7 +343,7 @@ Each step is one PR under 1000 lines and ends with its own check. Steps 2 and 3 
 ## 11. Open questions
 
 - **Q1. SDK line.** Resolved: the plugin targets `@armoriq/sdk` 0.8.24, the same codebase as `@armoriq/sdk-dev` with production as its default backend.
-- **Q2. Blocked rows and plan state.** The backend marks a whole plan failed when it receives a `blocked` row. For drift, that ends the plan on the first denied call. Should the backend treat `blocked` with `step_index: -1` as not affecting plan state? This is a backend change, needed before drift rows ship. ArmorClaude would need it too, to fix its own invisibility.
+- **Q2. Blocked rows and plan state.** Partly settled. ArmorIQ stores a reported `blocked` row without marking the plan failed, but any `blocked` row tied to a plan keeps it from reaching `completed` (conmap `hasRealBlock`). A held call is reported as `blocked`, so a plan whose held call was later approved never shows `completed`. ArmorClaude behaves the same. Fixing it is a backend change.
 - **Q3. Intent enforcement by default.** ArmorClaude's default policy is all-allow, so drift there is only recorded, even though its tool description says calls will be blocked. This design enforces the plan for side-effecting tools whenever the user is logged in. Product should confirm that default.
 
 ## 12. Follow-up issues for the reference plugins

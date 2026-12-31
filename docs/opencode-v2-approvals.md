@@ -8,7 +8,7 @@ When a workspace (v2) policy holds a call and the session has a signed intent pl
 ArmorIQ: ArmorIQ policy "<name>" holds <tool> for approval (<rule>). Approval request <id> is waiting for another workspace member. This call was not run; retry it with the same arguments after the request is approved.
 ```
 
-The held call is audited as `held`, not `blocked`, so the plan stays usable. After a member approves the request, the same call under the same plan is allowed once: the backend spends the approval. A rejected or expired request blocks the retry. If the session has no plan, or the request cannot be filed, the call stays stopped and the message says why.
+The held call is audited as `blocked` with `approval_required` in its error message, the status ArmorIQ accepts from a plugin. A `blocked` row does not mark the plan failed, so the plan stays usable, but ArmorIQ then never marks the plan `completed`. After a member approves the request, the same call under the same plan is allowed once: the backend spends the approval. A rejected or expired request blocks the retry. If the session has no plan, or the request cannot be filed, the call stays stopped and the message says why.
 
 Holds from a local policy (`require_approval`) or from the token's held tools are not filed and are denied with:
 

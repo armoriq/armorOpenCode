@@ -203,7 +203,7 @@ export class Runtime {
       deepFreeze(call.args);
       return;
     }
-    this.record(call, decision.kind === "hold" ? "held" : "blocked", decision, null, null, 0, now, capability);
+    this.record(call, "blocked", decision, null, null, 0, now, capability);
     throw new GuardDenied(decision);
   }
 
