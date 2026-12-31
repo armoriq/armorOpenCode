@@ -1,0 +1,226 @@
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { startStandIn, type StandIn } from "@armoriq/sdk-next/plugin/testing";
+import { readyEdge } from "../../src/io/edge.ts";
+import { createKeeper, type Keeper } from "../../src/state/keeper.ts";
+import { createPosture } from "../../src/state/posture.ts";
+import { createSessionStore } from "../../src/state/sessions.ts";
+import type { Plan, SessionID } from "../../src/types.ts";
+import { login, memoryLog, scratch, until } from "../io/helpers/stub.ts";
+
+let standIn: StandIn | undefined;
+let keepers: Keeper[] = [];
+let minted = 0;
+const S1 = "s1" as SessionID;
+
+beforeAll(() => {
+  delete process.env.ARMORIQ_PROXY_URL;
+  delete process.env.ARMORIQ_CSRG_URL;
+});
+
+afterEach(async () => {
+  for (const k of keepers) await k.stop();
+  keepers = [];
+  await standIn?.close();
+  standIn = undefined;
+  delete process.env.ARMORIQ_PROXY_URL;
+  delete process.env.ARMORIQ_CSRG_URL;
+});
+
+const mintBody = (planHash: unknown) => {
+  minted += 1;
+  return {
+    success: true,
+    jwt_token: `jwt-${minted}`,
+    plan_id: `plan-${minted}`,
+    plan_hash: planHash,
+    expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+    policy_validation: { validated: true, allowed_tools: ["bash"], denied_tools: ["rm"] },
+  };
+};
+
+const plan = (hash: string, tool = "bash"): Plan => ({
+  id: "",
+  hash,
+  goal: "list files",
+  steps: [{ tool, action: `run ${tool}` }],
+  revision: 0,
+  registeredInMessage: "m1",
+});
+
+async function setup() {
+  minted = 0;
+  standIn = await startStandIn();
+  process.env.ARMORIQ_PROXY_URL = standIn.url;
+  process.env.ARMORIQ_CSRG_URL = standIn.url;
+  standIn.answer("mint", (req) => ({ status: 200, body: mintBody((req.body as { plan_hash?: unknown }).plan_hash) }));
+  const me = login(standIn.url);
+  const { log, lines } = memoryLog();
+  const dataDir = scratch("aoc-keeper-");
+  const sessions = createSessionStore(scratch("aoc-sessions-"), () => "enforce");
+  const posture = createPosture({ dataDir, log });
+  const keeper = createKeeper({ dataDir, sessions, login: () => me, posture, log, tickMs: 3_600_000, registerWaitMs: 2_000 });
+  keepers.push(keeper);
+  keeper.start();
+  return { keeper, sessions, posture, me, lines, dataDir, standIn };
+}
+
+const routed = (name: string) => standIn!.requests.filter((r) => r.route === name);
+
+describe("token keeper", () => {
+  test("register mints through the SDK and mirrors the token and plan id into the session", async () => {
+    const { keeper, sessions, me, dataDir } = await setup();
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(S1, p, { status: "pending" });
+    const r = await keeper.register(me, S1, p);
+    expect(r.kind).toBe("active");
+    if (r.kind !== "active") return;
+    expect(r.token.jwt).toBe("jwt-1");
+    expect([...r.token.deniedTools]).toEqual(["rm"]);
+    const mint = routed("mint")[0]!;
+    expect(mint.headers["x-api-key"]).toBe("ak_live_test");
+    expect(sessions.get(S1).plan?.id).toBe("plan-1");
+    expect(sessions.get(S1).token).toMatchObject({ status: "active", jwt: "jwt-1" });
+    const tag = readyEdge(me)!.loginTag;
+    expect(readdirSync(join(dataDir, "keeper", tag, "sessions"))).toEqual(["s1.json"]);
+  });
+
+  test("a second plan while the token is live re-anchors it instead of minting again", async () => {
+    const { keeper, sessions, me } = await setup();
+    standIn!.answer("reanchor", () => ({ status: 200, body: { trustId: "trust-1", delta: "d" } }));
+    sessions.open(S1, null, "enforce");
+    const first = plan("h1");
+    sessions.setPlan(S1, first, { status: "pending" });
+    expect((await keeper.register(me, S1, first)).kind).toBe("active");
+    const second = plan("h2", "write");
+    sessions.setPlan(S1, second, { status: "pending" });
+    const r = await keeper.register(me, S1, second);
+    expect(r.kind).toBe("active");
+    expect(routed("mint")).toHaveLength(1);
+    expect(routed("reanchor")).toHaveLength(1);
+    expect((routed("reanchor")[0]!.body as { token?: unknown }).token).toBe("jwt-1");
+  });
+
+  test("a 402 from the mint leaves the plan pending and the posture over quota", async () => {
+    const { keeper, sessions, posture, me } = await setup();
+    standIn!.answer("mint", () => ({ status: 402, body: { message: "quota exceeded" } }));
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(S1, p, { status: "pending" });
+    const r = await keeper.register(me, S1, p);
+    expect(r.kind).toBe("pending");
+    expect(sessions.get(S1).token).toEqual({ status: "pending" });
+    await until(() => posture.of(me).kind === "quota_exhausted");
+  });
+
+  test("a 400 from the mint is a refusal of the plan: register says why, and the login stays reachable", async () => {
+    const { keeper, sessions, posture, me } = await setup();
+    standIn!.answer("mint", () => ({ status: 400, body: { error: "plan_format", path: "/version" } }));
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(S1, p, { status: "pending" });
+    const r = await keeper.register(me, S1, p);
+    expect(r.kind).toBe("refused");
+    if (r.kind !== "refused") return;
+    expect(r.reason).toContain("HTTP 400, plan_format");
+    expect(posture.of(me).kind).toBe("ok");
+  });
+
+  test("each session hears its own mint failure: one session's refusal is not reported to another", async () => {
+    const { keeper, sessions, me, dataDir } = await setup();
+    standIn!.answer("mint", (req) =>
+      (req.body as { context_id?: unknown }).context_id === "refused"
+        ? { status: 400, body: { error: "plan_format" } }
+        : { status: 408, body: { error: "slow_down" } },
+    );
+    const root = join(dataDir, "keeper", readyEdge(me)!.loginTag);
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "keeper.lease"), JSON.stringify({ pid: process.ppid, until: Date.now() + 60_000 }));
+    const REFUSED = "refused" as SessionID;
+    const FINE = "fine" as SessionID;
+    const p = plan("h1");
+    for (const id of [REFUSED, FINE]) {
+      sessions.open(id, null, "enforce");
+      sessions.setPlan(id, p, { status: "pending" });
+    }
+    const results = Promise.all([keeper.register(me, REFUSED, p), keeper.register(me, FINE, p)]);
+    await until(() => existsSync(join(root, "sessions", "refused.json")) && existsSync(join(root, "sessions", "fine.json")));
+    rmSync(join(root, "keeper.lease"));
+    keeper.kick();
+    const [refused, fine] = await results;
+    expect(refused.kind).toBe("refused");
+    if (refused.kind === "refused") expect(refused.reason).toContain("HTTP 400, plan_format");
+    expect(fine.kind).toBe("pending");
+  });
+
+  test("a slow mint for one session does not hold up another session's register", async () => {
+    const { keeper, sessions, me } = await setup();
+    standIn!.answer("mint", (req) =>
+      (req.body as { context_id?: unknown }).context_id === "slow"
+        ? { status: 200, hang: true }
+        : { status: 200, body: mintBody((req.body as { plan_hash?: unknown }).plan_hash) },
+    );
+    const SLOW = "slow" as SessionID;
+    const FAST = "fast" as SessionID;
+    for (const id of [SLOW, FAST]) sessions.open(id, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(SLOW, p, { status: "pending" });
+    void keeper.register(me, SLOW, p);
+    await until(() => routed("mint").length === 1);
+    sessions.setPlan(FAST, p, { status: "pending" });
+    const r = await keeper.register(me, FAST, p);
+    expect(r.kind).toBe("active");
+  });
+
+  test("revoking a plan whose token was never issued sends nothing and says so", async () => {
+    const { keeper, sessions, me } = await setup();
+    standIn!.answer("mint", () => ({ status: 400, body: { error: "plan_format" } }));
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(S1, p, { status: "pending" });
+    await keeper.register(me, S1, p);
+    expect(await keeper.revoke(me, S1, "done")).toEqual({ ok: true, revoked: false });
+    expect(routed("revoke")).toHaveLength(0);
+  });
+
+  test("revoke sends the held token to the trust route and refuses a second revoke", async () => {
+    const { keeper, sessions, me } = await setup();
+    standIn!.answer("revoke", () => ({ status: 200, body: { trustId: "trust-2", delta: "d" } }));
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(S1, p, { status: "pending" });
+    await keeper.register(me, S1, p);
+    expect(await keeper.revoke(me, S1, "done")).toEqual({ ok: true, revoked: true });
+    expect((routed("revoke")[0]!.body as { token?: unknown }).token).toBe("jwt-1");
+    expect(await keeper.revoke(me, S1, "again")).toEqual({ ok: false, reason: "this session holds no intent token" });
+  });
+
+  test("a failed revoke keeps the token so the session can retry", async () => {
+    const { keeper, sessions, me } = await setup();
+    standIn!.answer("revoke", () => ({ status: 500, body: { message: "boom" } }));
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(S1, p, { status: "pending" });
+    await keeper.register(me, S1, p);
+    const r = await keeper.revoke(me, S1, "done");
+    expect(r.ok).toBe(false);
+    standIn!.answer("revoke", () => ({ status: 200, body: { trustId: "trust-3", delta: "d" } }));
+    expect(await keeper.revoke(me, S1, "retry")).toEqual({ ok: true, revoked: true });
+    expect(routed("revoke").map((q) => (q.body as { token?: unknown }).token)).toEqual(["jwt-1", "jwt-1"]);
+  });
+
+  test("an ended session revokes its token and removes its record", async () => {
+    const { keeper, sessions, me, dataDir } = await setup();
+    standIn!.answer("revoke", () => ({ status: 200, body: { trustId: "trust-4", delta: "d" } }));
+    sessions.open(S1, null, "enforce");
+    const p = plan("h1");
+    sessions.setPlan(S1, p, { status: "pending" });
+    await keeper.register(me, S1, p);
+    keeper.ended(S1);
+    const file = join(dataDir, "keeper", readyEdge(me)!.loginTag, "sessions", "s1.json");
+    await until(() => routed("revoke").length === 1 && !existsSync(file));
+    expect((routed("revoke")[0]!.body as { reason?: unknown }).reason).toBe("opencode session deleted");
+  });
+});

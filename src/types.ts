@@ -84,7 +84,10 @@ export type Token =
       deniedTools: ReadonlySet<string>;
       heldTools: ReadonlySet<string>;
     }
-  | { status: "refused"; code: "account_revoked" | "billing_blocked" };
+  | { status: "refused"; code: "account_revoked" | "billing_blocked" }
+  | { status: "pending" };
+
+export type ActiveToken = Extract<Token, { status: "active" }>;
 
 export type Session = {
   id: SessionID;
