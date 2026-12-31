@@ -49,7 +49,7 @@ function coercePlanArgs(raw: unknown): unknown {
 
 // For hosts whose tool names differ from the core's: the plan arguments with each step's action and
 // tool renamed, so a plan the model writes in the host's vocabulary checks against translated calls.
-export function renamePlanTools(raw: unknown, rename: (name: string) => string): unknown {
+export function renamePlanTools(raw: unknown, rename: (name: string) => string, renameArgs?: (tool: string, args: Record<string, unknown>) => Record<string, unknown>): unknown {
   const args = coercePlanArgs(tryJson(raw));
   if (!isPlainObject(args) || !Array.isArray(args.steps)) return args;
   const renamed = (v: unknown) => {
@@ -58,9 +58,16 @@ export function renamePlanTools(raw: unknown, rename: (name: string) => string):
     const next = rename(name);
     return next === name ? v : next;
   };
-  const steps = args.steps.map((step) =>
-    isPlainObject(step) ? { ...step, action: renamed(step.action), ...(step.tool === undefined ? {} : { tool: renamed(step.tool) }) } : step,
-  );
+  const steps = args.steps.map((step) => {
+    if (!isPlainObject(step)) return step;
+    const action = renamed(step.action);
+    const tool = step.tool === undefined ? undefined : renamed(step.tool);
+    const name = typeof tool === "string" ? tool : typeof action === "string" ? action : "";
+    const named = (args: unknown) => (renameArgs && isPlainObject(args) ? renameArgs(planToolName(name), args) : args);
+    const stated = isPlainObject(step.arguments) ? { arguments: named(step.arguments) } : {};
+    const inputs = isPlainObject(step.metadata) && isPlainObject(step.metadata.inputs) ? { metadata: { ...step.metadata, inputs: named(step.metadata.inputs) } } : {};
+    return { ...step, action, ...(tool === undefined ? {} : { tool }), ...stated, ...inputs };
+  });
   return { ...args, steps };
 }
 
@@ -116,6 +123,25 @@ function isSubsetValue(candidate: unknown, target: unknown): boolean {
   return candidate === target;
 }
 
+export const OPEN_ARGUMENTS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["bash", ["description", "timeout", "background"]],
+  ["task", ["description"]],
+]);
+
+export const HOST_PATH_ARGUMENTS: ReadonlySet<string> = new Set(["filePath"]);
+
+function plannedValues(tool: string, params: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const open = OPEN_ARGUMENTS.get(tool) ?? [];
+  const values: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(params)) {
+    if (open.includes(name)) continue;
+    const kind = isPlainObject(value) && Object.keys(value).length === 1 ? Object.keys(value)[0] : undefined;
+    if (kind === "free" || kind === "deferred") continue;
+    values[name] = kind === "lit" ? (value as { lit: unknown }).lit : value;
+  }
+  return values;
+}
+
 export type PlanCheck = { inPlan: boolean; stepIndex: number | null; paramMismatch: boolean };
 
 // Tool membership decides; params are advisory as in ArmorClaude
@@ -136,7 +162,7 @@ export function checkCall(plan: Plan, call: ToolCall, cursor: number): PlanCheck
       unconstrained = true;
       return;
     }
-    if (isSubsetValue(step.params, call.args)) {
+    if (isSubsetValue(plannedValues(tool, step.params), call.args)) {
       anyParamMatch = true;
       if (idx >= cursor && firstAheadParams < 0) firstAheadParams = idx;
     }

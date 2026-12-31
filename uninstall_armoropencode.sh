@@ -16,7 +16,7 @@ set -euo pipefail
 
 PACKAGE="@armoriq/armoropencode"
 PRODUCT="armoropencode"
-SDK_SPEC="@armoriq/sdk@^0.8.24"
+SDK_SPEC="@armoriq/sdk-dev@^1.3.0"
 CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/opencode"
 CONFIG_NAMES=(opencode.jsonc opencode.json config.json)
 DATA_DIR="${HOME}/.armoriq/armoropencode"

@@ -63,7 +63,7 @@ const replies = [
   [false, "Plan recorded, but ArmorIQ has not issued its intent token yet (InvalidTokenException: Token issuance failed: offline). The plugin keeps trying in the background; side-effecting calls stay blocked until the token arrives, so retry them shortly."],
   [false, "Plan recorded, but ArmorIQ has not issued its intent token yet. The plugin keeps trying in the background; side-effecting calls stay blocked until the token arrives, so retry them shortly."],
   [false, "Plan not registered: ArmorIQ refused the plan as too large. Register a shorter plan with fewer steps."],
-  [false, "Plan not registered: ArmorIQ refused this plan (Token issuance failed: Bad Request (HTTP 400, plan_format)), so no intent token was issued and side-effecting calls stay blocked. Correct the plan and call register_intent_plan again."],
+  [false, "Plan not registered: ArmorIQ does not accept plans in the format this version of ArmorOpenCode sends (plan_format). Do not register the plan again: no change to it can be accepted. Tell the user that ArmorOpenCode needs an update. Side-effecting calls stay blocked until then."],
   [false, "No registered plan to re-anchor. Call register_intent_plan first."],
   [false, "future unknown reply"],
 ] as const;

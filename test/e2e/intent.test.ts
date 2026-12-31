@@ -13,7 +13,7 @@ const TIMEOUT = 120_000;
 
 const plan = (...tools: string[]): ScriptedCall => ({
   tool: "register_intent_plan",
-  args: { goal: "list the project files", steps: tools.map((tool) => ({ action: `use ${tool}`, tool })) },
+  args: { goal: "list the project files", steps: tools.map((tool) => ({ action: `use ${tool}`, tool, arguments: {} })) },
 });
 const bash: ScriptedCall = { tool: "bash", args: { command: "ls", description: "list files" } };
 const write: ScriptedCall = { tool: "write", args: { filePath: "drift.txt", content: "should never be written" } };
@@ -56,7 +56,7 @@ describe.skipIf(!HAVE_OPENCODE)("harness plumbing (stand-in plugin)", () => {
 
       expect(routes(backend)).toEqual(["POST /iap/sdk/token", "POST /iap/audit/batch"]);
       const [mint, audit] = backend.requests() as [any, any];
-      expect(mint.body.plan.steps).toEqual([{ action: "use bash", tool: "bash" }]);
+      expect(mint.body.plan.steps).toEqual([{ action: "use bash", tool: "bash", arguments: {} }]);
       expect(audit.body.rows.map((r: any) => [r.tool, r.status, r.plan_id ?? null])).toEqual([
         ["bash", "success", "plan-1"],
         ["write", "blocked", null],
@@ -97,10 +97,8 @@ describe.skipIf(!HAVE_OPENCODE || !core.ready)(`ArmorOpenCode intent scenarios${
 
       const mints = backend.requests().filter((r) => r.path === "/v1/tokens");
       expect(mints).toHaveLength(1);
-      expect((mints[0]?.body as any).plan.steps[0]).toMatchObject({
-        tool: "bash",
-        arguments: { command: "ls" },
-      });
+      expect((mints[0]?.body as any).plan.version).toBe("2");
+      expect((mints[0]?.body as any).plan.steps[0]).toEqual({ mcp: "opencode", tool: "bash", arguments: { command: { lit: "ls" }, description: { free: null }, timeout: { free: null }, background: { free: null } } });
       expect((mints[0]?.body as any).context_id).toMatch(/^ses_[A-Za-z0-9]+$/);
       expect(routes(backend)).not.toContain("POST /iap/enforce");
       expect(routes(backend)).not.toContain("POST /iap/verify-step");

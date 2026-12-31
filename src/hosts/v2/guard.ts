@@ -1,9 +1,9 @@
 import type { ArmorHost } from "../../host.ts";
-import { deepFreeze } from "../../runtime.ts";
+import { deepFreeze, GuardDenied } from "../../runtime.ts";
 import type { SessionID } from "../../types.ts";
 import { CallPairs } from "./calls.ts";
 import type { V2Context } from "./context.ts";
-import { canonicalArgs, canonicalTool, resultText } from "./tools.ts";
+import { canonicalArgs, canonicalTool, hostArgsInDenial, resultText } from "./tools.ts";
 
 const sid = (id: string) => id as SessionID;
 
@@ -15,7 +15,6 @@ function neverRan(error: { readonly error?: unknown }): boolean {
   return typeof cause._tag === "string" && cause._tag.startsWith("Permission.");
 }
 
-// execute.before throws to block; V2 shows the model only the Error message, the same text V1 shows.
 // execute.after never fires for a blocked call, so the runtime writes the blocked row from before.
 export async function registerGuard(ctx: V2Context, host: ArmorHost): Promise<void> {
   const calls = new CallPairs();
@@ -27,6 +26,7 @@ export async function registerGuard(ctx: V2Context, host: ArmorHost): Promise<vo
       await host.toolBefore({ sessionId: sid(event.sessionID), callId, tool, args: canonicalArgs(tool, event.input), ...(ctx.location?.directory ? { workspace: ctx.location.directory } : {}) });
     } catch (error) {
       calls.cancel(event.id, event.tool, callId);
+      if (error instanceof GuardDenied && error.decision.kind === "deny" && error.decision.code === "intent_drift") error.message = hostArgsInDenial(tool, error.message);
       throw error;
     }
     deepFreeze(event.input);

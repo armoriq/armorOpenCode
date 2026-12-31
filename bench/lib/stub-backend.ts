@@ -14,6 +14,12 @@ export type StubBackend = {
 
 const uuid = () => crypto.randomUUID();
 
+export function reanchorDelta(body: unknown): string {
+  const trigger = (body as { trigger?: { turn?: unknown; request_sha256?: unknown } } | null)?.trigger ?? {};
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return [part({ alg: "EdDSA" }), part({ change: { class: ["steps"] }, trigger: { turn: trigger.turn ?? 0, req: trigger.request_sha256 ?? "" } }), "sig"].join(".");
+}
+
 // Only plan mints and trust calls take an id, so a health probe or telemetry call cannot shift them.
 function defaultBody(method: string, path: string, body: any, next: () => number): unknown {
   const route = `${method} ${path}`;
@@ -43,7 +49,8 @@ function defaultBody(method: string, path: string, body: any, next: () => number
     };
   }
   if (route === "POST /iap/trust/reanchor" || route === "POST /iap/trust/revoke") return { success: true, trustId: `trust-${next()}` };
-  if (route === "POST /v1/trust/reanchor" || route === "POST /v1/trust/revoke") return { trustId: `trust-${next()}`, delta: "d" };
+  if (route === "POST /v1/trust/reanchor") return { trustId: `trust-${next()}`, delta: reanchorDelta(body) };
+  if (route === "POST /v1/trust/revoke") return { trustId: `trust-${next()}`, delta: "d" };
   if (route === "GET /v1/policy/bundle") {
     return {
       orgId: "org-stub",

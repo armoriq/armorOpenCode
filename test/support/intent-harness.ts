@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { BundleAgent } from "../../src/core/v2-decision.ts";
 import type { Runtime } from "../../src/runtime.ts";
+import type { StepIdentity } from "../../src/state/keeper.ts";
 import type { CompiledPolicy, Decision, Login, Plan, Session, ToolCall } from "../../src/types.ts";
+import { reanchorDelta } from "../../bench/lib/stub-backend.ts";
 import { decide as realDecide } from "../../src/core/decide.ts";
 
 const OWN = new Set(["register_intent_plan", "policy_read", "trust_reanchor", "trust_revoke"]);
@@ -40,7 +42,7 @@ export function startStubBackend() {
   const requests: StubRequest[] = [];
   const queued = new Map<string, StubReply[]>();
   let planSeq = 0;
-  const routes: Record<string, () => Response> = {
+  const routes: Record<string, (body: unknown) => Response> = {
     "/v1/tokens": () => {
       planSeq += 1;
       return Response.json({
@@ -52,7 +54,7 @@ export function startStubBackend() {
         policy_validation: { validated: true, allowed_tools: [], denied_tools: [] },
       });
     },
-    "/v1/trust/reanchor": () => Response.json({ trustId: "trust-reanchor", delta: "d" }),
+    "/v1/trust/reanchor": (body) => Response.json({ trustId: "trust-reanchor", delta: reanchorDelta(body) }),
     "/v1/trust/revoke": () => Response.json({ trustId: "trust-revoke", delta: "d" }),
   };
   const server = Bun.serve({
@@ -63,7 +65,7 @@ export function startStubBackend() {
       const body = await req.json().catch(() => null);
       requests.push({ path: url.pathname, body, at: Date.now() });
       const queuedReply = await replyWith(queued.get(url.pathname)?.shift() ?? {});
-      return queuedReply ?? routes[url.pathname]?.() ?? Response.json({ message: "not found" }, { status: 404 });
+      return queuedReply ?? routes[url.pathname]?.(body) ?? Response.json({ message: "not found" }, { status: 404 });
     },
   });
   const url = `http://127.0.0.1:${server.port}`;
@@ -97,7 +99,11 @@ async function replyWith(reply: StubReply): Promise<Response | null> {
 export type FakeRuntime = Runtime & { auditRows: unknown[]; notes: unknown[]; warnings: string[]; signedOut: string[]; setLogin(l: Login | null): void; setPolicy(p: CompiledPolicy): void; setBundle(agent: BundleAgent | undefined | null): void };
 
 // Only the Runtime members the intent tools and /armor touch.
-export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()): Promise<FakeRuntime> {
+export async function fakeRuntime(
+  login: Login | null,
+  policy = allowAllPolicy(),
+  dirs = { sessions: mkdtempSync(path.join(tmpdir(), "aoc-sessions-")), keeper: mkdtempSync(path.join(tmpdir(), "aoc-keeper-")) },
+): Promise<FakeRuntime> {
   const { createSessionStore } = await import("../../src/state/sessions.ts");
   const { createKeeper } = await import("../../src/state/keeper.ts");
   let current = login;
@@ -109,12 +115,22 @@ export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()
   const warnings: string[] = [];
   const signedOut: string[] = [];
   const log = { info() {}, warn: (m: string) => void warnings.push(m), error: (m: string) => void warnings.push(m) };
-  const sessions = createSessionStore(mkdtempSync(path.join(tmpdir(), "aoc-sessions-")), mode);
+  const sessions = createSessionStore(dirs.sessions, mode);
   const notes: unknown[] = [];
   const posture = { of: () => ({ kind: "ok" }), note: (_login: unknown, outcome: unknown) => void notes.push(outcome) };
+  const self: { planStep?: StepIdentity } = {};
   const rt = {
     sessions,
-    keeper: createKeeper({ dataDir: mkdtempSync(path.join(tmpdir(), "aoc-keeper-")), sessions, login: () => current, posture: posture as never, log, tickMs: 3_600_000, registerWaitMs: 2_000 }),
+    keeper: createKeeper({
+      dataDir: dirs.keeper,
+      sessions,
+      login: () => current,
+      posture: posture as never,
+      log,
+      tickMs: 3_600_000,
+      registerWaitMs: 2_000,
+      identify: (tool) => self.planStep?.(tool) ?? { mcp: "opencode", tool },
+    }),
     policy: { current: () => pol, stop() {} },
     bundle: {
       current: async () => bundleView(),
@@ -135,6 +151,8 @@ export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()
     log,
     login: () => current,
     refused: () => null,
+    triggers: new Map(),
+    triggerFor: () => undefined,
     mode,
     auditRows,
     notes,
@@ -151,12 +169,16 @@ export async function fakeRuntime(login: Login | null, policy = allowAllPolicy()
       bundleAgent = agent;
     },
   };
+  self.planStep = (tool) => {
+    const own = (rt as { planStep?: StepIdentity }).planStep;
+    return own ? own.call(rt, tool) : { mcp: "opencode", tool };
+  };
   return rt as unknown as FakeRuntime;
 }
 
 export const planArgs = (...tools: string[]) => ({
   goal: `use ${tools.join(", ")}`,
-  steps: tools.map((t) => ({ action: t, description: `run ${t}` })),
+  steps: tools.map((t) => ({ action: t, description: `run ${t}`, arguments: {} })),
 });
 
 export type { Plan };
