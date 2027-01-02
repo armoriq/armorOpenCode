@@ -141,7 +141,7 @@ function condition(c: Statement["conditions"][number], effect: Statement["effect
   const list = Array.isArray(c.value) ? c.value.join(", ") : String(c.value);
   if (c.field === "bash.program" && (c.op === "in" || c.op === "eq")) {
     if (effect === "permit") return `every command it runs is ${list}, by name or path`;
-    return `it runs ${list} by name or path anywhere in the command, including through wrappers and nested shells, or runs a program that cannot be determined`;
+    return `it runs ${list} by name or path, or a program that cannot be read (best effort: common wrappers and nested shells are followed, not aliases, copies of a program or code that builds a command at runtime)`;
   }
   if (c.field === "bash.hasWriteRedirection" && c.op === "eq") return c.value ? "the command writes a file" : "the command writes no file";
   return `${c.field} ${c.op} ${JSON.stringify(c.value)}`;
@@ -218,7 +218,7 @@ async function confirm(file: string, id: string, now: number, dialog: ConfirmDia
   const compiled = compilePolicy(proposal.document);
   if (!compiled.ok || canonicalPolicyHash(normalizePolicyIr(proposal.document)) !== proposal.proposalHash) return `${proposal.id} failed its integrity check. Stage the change again.`;
   const answer = await dialog(`Apply this change to the local ArmorIQ policy (${file})?\n\n${proposal.reason}\n${proposal.summary}\n\nClick Apply only if you asked for this change yourself.`);
-  if (answer === "untrusted") return `Not applied: NODE_OPTIONS is set in OpenCode's environment, so the confirm dialog is not trusted. Start OpenCode without it and stage the change again.`;
+  if (answer === "no-program") return `Not applied: a policy change is applied only after you click Apply in a system dialog, and no dialog program was found. Install zenity or kdialog and stage the change again, or edit ${file} yourself.`;
   if (answer === "unavailable") return `Not applied: a policy change is applied only after you click Apply in a system dialog, and none can be shown here (no desktop session, or over SSH). Edit ${file} yourself instead.`;
   if (answer !== "apply") return `Not applied: the dialog was cancelled or closed. Stage the change again to retry.`;
   if (load(file).version !== proposal.baseVersion) return `The policy file changed while the dialog was open. Stage the change again.`;

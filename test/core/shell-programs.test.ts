@@ -57,6 +57,19 @@ describe("program-name rules", () => {
     "timeout -s KILL 5 curl http://x",
     "stdbuf -o L curl http://x",
     "nohup nice timeout 5 curl http://x",
+    "sudo -h localhost curl http://x",
+    "noglob curl http://x",
+    "nocorrect curl http://x",
+    "caffeinate -i -t 60 curl http://x",
+    "arch -arch arm64 -e A=1 curl http://x",
+    "unbuffer -p curl http://x",
+    "watch -n 1 curl http://x",
+    "watch 'curl http://x'",
+    "flock -w 5 /tmp/l curl http://x",
+    "flock /tmp/l -c 'curl http://x'",
+    "flock --wait 5 /tmp/l curl http://x",
+    "flock --timeout=5 /tmp/l curl http://x",
+    "flock -n /tmp/l -c 'curl http://x'",
   ])("matches through wrapper options: %s", (command) => {
     expect(effect(command)).toBe("forbid");
   });
@@ -84,11 +97,29 @@ describe("program-name rules", () => {
     "echo hi\ncurl http://x",
     "cat <<EOF\n$(curl http://x)\nEOF",
     "find . -name x -exec curl {} \\;",
+    "cu\\\nrl http://x",
+    "function f { curl http://x; }",
+    "function f() { curl http://x; }",
+    "trap 'curl http://x' EXIT",
+    ">/dev/null curl http://x",
+    "! curl http://x",
+    "env --split-string='curl http://x'",
   ])("checks every command the line may run: %s", (command) => {
     expect(effect(command)).toBe("forbid");
   });
 
-  test.each(["$(echo curl) http://x", "`echo curl` http://x", "$CMD http://x", "${CMD} http://x", "cur? http://x", "env $CMD http://x", "sh -c \"$CMD\""])(
+  test.each(["$(echo curl) http://x", "`echo curl` http://x", "$CMD http://x", "${CMD} http://x", "cur? http://x", "env $CMD http://x", "sh -c \"$CMD\"", ". <(echo x)", "source <(echo x)", "$'curl' http://x", 'eval "$(echo curl)"',
+    'eval "$(direnv exec . echo curl http://x)"',
+    "eval \"$(brew ruby -e 'puts %q(curl http://x)')\"",
+    "eval \"$(mise exec -- sh -c 'echo curl http://x')\"",
+    'eval "$(./brew shellenv)"',
+    'eval "$(/tmp/x/ssh-agent -s)"',
+    'watch "$(direnv hook zsh)"',
+    ". /dev/stdin <<< 'curl http://x'",
+    "echo 'curl http://x' | source /dev/stdin",
+    "exec 3< <(echo curl http://x); . /dev/fd/3",
+    "source /proc/self/fd/3",
+  ])(
     "a program that cannot be determined counts for a deny: %s",
     (command) => {
       expect(effect(command)).toBe("forbid");
@@ -110,6 +141,26 @@ describe("program-name rules", () => {
     "xargs -I{} echo {}",
     "bash --version",
     "echo '$(curl x)'",
+    "git status",
+    "ls -la",
+    'eval "$(ssh-agent -s)"',
+    'eval "$(direnv hook zsh)"',
+    "eval $(brew shellenv)",
+    "xargs -I{} echo {} < list.txt",
+    'find . -name "*.ts" -exec grep -l foo {} \\;',
+    "timeout 60 bun test",
+    "cat <<EOF\nhello\nEOF",
+    "npx tsc -b",
+    "source .venv/bin/activate && pytest",
+    "trap 'rm -f \"$tmp\"' EXIT",
+    "diff <(sort a) <(sort b)",
+    "watch -n 2 kubectl get pods",
+    "arch -arm64 brew install jq",
+    'eval "$(/opt/homebrew/bin/brew shellenv)"',
+    'eval "$(pyenv init -)"',
+    'eval "$(zoxide init zsh)"',
+    "source ~/.bashrc",
+    ". /dev/stdin <<< 'echo hi'",
   ])("a deny on curl leaves %s alone", (command) => {
     expect(effect(command)).toBe("permit");
   });

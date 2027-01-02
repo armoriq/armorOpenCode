@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dialogText, nativeConfirmDialog, type Run, type RunResult } from "../../src/commands/dialog.ts";
 
 type Call = { cmd: string; args: readonly string[]; env: Record<string, string> };
@@ -22,6 +24,7 @@ describe("native confirm dialog", () => {
     const script = calls[0]!.args.filter((_, i, a) => a[i - 1] === "-e").join("\n");
     expect(script).toContain("set answer to display dialog (item 1 of argv)");
     expect(script).toContain('if button returned of answer is "Apply" then return "apply"');
+    expect(script).toContain('buttons {"Cancel", "Apply"} default button "Cancel" cancel button "Cancel"');
     expect(script).not.toContain("result");
     expect(calls[0]!.args.at(-1)).toBe("Apply?");
   });
@@ -34,19 +37,31 @@ describe("native confirm dialog", () => {
     expect(await nativeConfirmDialog({}, "darwin", runner({ code: null, missing: true }).run)("x")).toBe("unavailable");
   });
 
-  test("NODE_OPTIONS refuses the confirm and over SSH no dialog is shown", async () => {
-    const node = runner();
-    expect(await nativeConfirmDialog({ NODE_OPTIONS: "--require x" }, "darwin", node.run)("x")).toBe("untrusted");
+  test("NODE_OPTIONS stays out of the dialog's environment and over SSH no dialog is shown", async () => {
+    const node = runner({ stdout: "apply" });
+    expect(await nativeConfirmDialog({ NODE_OPTIONS: "--require x" }, "darwin", node.run)("x")).toBe("apply");
+    expect(node.calls[0]!.env.NODE_OPTIONS).toBeUndefined();
     const ssh = runner();
     expect(await nativeConfirmDialog({ SSH_CONNECTION: "1 2 3 4" }, "darwin", ssh.run)("x")).toBe("unavailable");
-    expect([...node.calls, ...ssh.calls]).toEqual([]);
+    expect(ssh.calls).toEqual([]);
   });
 
   test("Linux passes only the display variables, tries zenity then kdialog, and needs a display", async () => {
     const both = runner({ code: null, missing: true }, { code: 0 });
     expect(await nativeConfirmDialog({ ...agentEnv, DISPLAY: ":0", XDG_RUNTIME_DIR: "/run/user/1" }, "linux", both.run)("x")).toBe("apply");
     expect(both.calls.map((c) => c.cmd)).toEqual(["/usr/bin/zenity", "/usr/bin/kdialog"]);
-    expect(both.calls[0]!.env).toEqual({ PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8", DISPLAY: ":0", XDG_RUNTIME_DIR: "/run/user/1" });
+    const { HOME: home, ...rest } = both.calls[0]!.env;
+    expect(rest).toEqual({ PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8", DISPLAY: ":0", XDG_RUNTIME_DIR: "/run/user/1", XAUTHORITY: "/h/.Xauthority" });
+    expect(home).toStartWith(tmpdir());
+    expect(home).not.toBe("/h");
+    expect(both.calls[1]!.env.HOME).toBe(home);
+    expect(existsSync(home!)).toBe(false);
+    expect(both.calls[0]!.args).toEqual(expect.arrayContaining(["--no-markup", "--default-cancel"]));
+    const x11 = runner({ code: 0 });
+    await nativeConfirmDialog({ DISPLAY: ":0", XAUTHORITY: "/run/user/1/xauth", HOME: "/h" }, "linux", x11.run)("x");
+    expect(x11.calls[0]!.env.XAUTHORITY).toBe("/run/user/1/xauth");
+    expect(await nativeConfirmDialog({ DISPLAY: ":0" }, "linux", runner({ code: 1, stderr: "Gtk-WARNING: cannot open display: :0" }).run)("x")).toBe("unavailable");
+    expect(await nativeConfirmDialog({ DISPLAY: ":0" }, "linux", runner({ code: null, missing: true }, { code: null, missing: true }).run)("x")).toBe("no-program");
     expect(await nativeConfirmDialog({ DISPLAY: ":0" }, "linux", runner({ code: 1 }).run)("x")).toBe("cancel");
     expect(await nativeConfirmDialog({}, "linux", runner().run)("x")).toBe("unavailable");
     expect(await nativeConfirmDialog({ DISPLAY: ":0 $(x)" }, "linux", runner().run)("x")).toBe("unavailable");
