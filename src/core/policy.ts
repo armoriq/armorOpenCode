@@ -314,7 +314,20 @@ function str(value: unknown): string {
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "csh", "tcsh", "fish"]);
 const KEYWORDS = new Set(["!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac", "coproc", "function"]);
-const EVAL_SOURCES = new Set(["ssh-agent", "direnv", "brew", "pyenv", "rbenv", "fnm", "mise", "zoxide", "starship"]);
+const SHELL_NAME = "(bash|zsh|fish|sh|posix)";
+const EVAL_SOURCES: Record<string, RegExp> = {
+  "ssh-agent": /^-[sc]$/,
+  brew: new RegExp(`^shellenv( ${SHELL_NAME})?$`),
+  direnv: new RegExp(`^hook ${SHELL_NAME}$`),
+  pyenv: new RegExp(`^init( -| --path)?( ${SHELL_NAME})?$`),
+  rbenv: new RegExp(`^init( -)?( ${SHELL_NAME})?$`),
+  fnm: new RegExp(`^env( --use-on-cd| --shell[= ]${SHELL_NAME})*$`),
+  mise: new RegExp(`^activate ${SHELL_NAME}$`),
+  zoxide: new RegExp(`^init ${SHELL_NAME}( --cmd [a-z]+)?$`),
+  starship: new RegExp(`^init ${SHELL_NAME}( --print-full-init)?$`),
+};
+const SYSTEM_BIN = /^\/(usr\/bin|bin|usr\/local\/bin|opt\/homebrew\/bin|home\/linuxbrew\/\.linuxbrew\/bin)\/[^/]+$/;
+const FD_PATH = /^\/(dev\/fd|proc\/[^/]+\/fd)\//;
 const MAX_WRAPPERS = 8;
 const MAX_DEPTH = 8;
 const MAX_NEST = 32;
@@ -335,7 +348,7 @@ const WRAPPERS: Record<string, Spec> = {
   nocorrect: { value: "" },
   unbuffer: { value: "" },
   caffeinate: { value: "tw" },
-  flock: { value: "wE", long: ["timeout", "conflict-exit-code", "fcntl-start", "fcntl-length", "fd"], operands: 1 },
+  flock: { value: "wE", long: ["timeout", "wait", "conflict-exit-code"], operands: 1 },
   setsid: { value: "" },
   busybox: { value: "" },
   exec: { value: "a" },
@@ -669,7 +682,7 @@ function resolve(cmd: Simple, depth: number): ShellCommand[] {
     } else if (program === "eval" || program === "watch") {
       if (program === "watch") i = options(words, i, WATCH);
       const rest = words.slice(i);
-      if (rest.length === 1 && rest[0]!.sub !== undefined && evalSource(rest[0]!.sub, depth)) return [{ programs, known: true }];
+      if (program === "eval" && rest.length === 1 && rest[0]!.sub !== undefined && evalSource(rest[0]!.sub)) return [{ programs, known: true }];
       if (rest.some((w) => !w.known)) return [{ programs, known: false }];
       return prefixed(programs, parse(rest.map((w) => w.text).join(" "), depth + 1));
     } else if (program === "find") {
@@ -688,7 +701,11 @@ function resolve(cmd: Simple, depth: number): ShellCommand[] {
       if (!action.known) return [{ programs, known: false }];
       return prefixed(programs, parse(action.text, depth + 1));
     } else if (program === "." || program === "source") {
-      return [{ programs, known: !words.slice(i).some((w) => w.proc) }];
+      const file = words[i];
+      if (!file) return [{ programs, known: true }];
+      if (!file.known || words.slice(i).some((w) => w.proc)) return [{ programs, known: false }];
+      if (file.text === "/dev/stdin" || file.text === "/dev/fd/0") return resolveShell(cmd, [], 0, programs, depth);
+      return [{ programs, known: !FD_PATH.test(file.text) }];
     } else if (program === "arch") {
       while (words[i]?.known && words[i]!.text.startsWith("-")) i += /^-(arch|e|d)$/.test(words[i]!.text) ? 2 : 1;
     } else if (SHELLS.has(program)) return resolveShell(cmd, words, i, programs, depth);
@@ -703,9 +720,15 @@ function resolve(cmd: Simple, depth: number): ShellCommand[] {
   }
 }
 
-function evalSource(sub: string, depth: number): boolean {
-  const inner = parse(sub, depth + 1);
-  return inner.length === 1 && inner[0]!.known && inner[0]!.programs.length === 1 && EVAL_SOURCES.has(inner[0]!.programs[0]!);
+function evalSource(sub: string): boolean {
+  const { commands, subs } = lex(sub);
+  const cmd = commands.length === 1 && !subs.length ? commands[0]! : undefined;
+  if (!cmd || cmd.stdinUnknown || cmd.scripts.length || !cmd.words.length) return false;
+  if (cmd.words.some((w) => !w.known || w.sub !== undefined || w.proc)) return false;
+  const [head, ...args] = cmd.words.map((w) => w.text);
+  const name = head!.slice(head!.lastIndexOf("/") + 1);
+  if (name !== head && !SYSTEM_BIN.test(head!)) return false;
+  return Object.hasOwn(EVAL_SOURCES, name) && EVAL_SOURCES[name]!.test(args.join(" "));
 }
 
 function parse(text: string, depth: number): ShellCommand[] {

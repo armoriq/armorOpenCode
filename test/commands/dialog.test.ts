@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dialogText, nativeConfirmDialog, type Run, type RunResult } from "../../src/commands/dialog.ts";
 
 type Call = { cmd: string; args: readonly string[]; env: Record<string, string> };
@@ -48,11 +50,16 @@ describe("native confirm dialog", () => {
     const both = runner({ code: null, missing: true }, { code: 0 });
     expect(await nativeConfirmDialog({ ...agentEnv, DISPLAY: ":0", XDG_RUNTIME_DIR: "/run/user/1" }, "linux", both.run)("x")).toBe("apply");
     expect(both.calls.map((c) => c.cmd)).toEqual(["/usr/bin/zenity", "/usr/bin/kdialog"]);
-    expect(both.calls[0]!.env).toEqual({ PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8", DISPLAY: ":0", XDG_RUNTIME_DIR: "/run/user/1", HOME: "/h" });
+    const { HOME: home, ...rest } = both.calls[0]!.env;
+    expect(rest).toEqual({ PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8", DISPLAY: ":0", XDG_RUNTIME_DIR: "/run/user/1", XAUTHORITY: "/h/.Xauthority" });
+    expect(home).toStartWith(tmpdir());
+    expect(home).not.toBe("/h");
+    expect(both.calls[1]!.env.HOME).toBe(home);
+    expect(existsSync(home!)).toBe(false);
     expect(both.calls[0]!.args).toEqual(expect.arrayContaining(["--no-markup", "--default-cancel"]));
     const x11 = runner({ code: 0 });
     await nativeConfirmDialog({ DISPLAY: ":0", XAUTHORITY: "/run/user/1/xauth", HOME: "/h" }, "linux", x11.run)("x");
-    expect(x11.calls[0]!.env).toMatchObject({ XAUTHORITY: "/run/user/1/xauth", HOME: "/h" });
+    expect(x11.calls[0]!.env.XAUTHORITY).toBe("/run/user/1/xauth");
     expect(await nativeConfirmDialog({ DISPLAY: ":0" }, "linux", runner({ code: 1, stderr: "Gtk-WARNING: cannot open display: :0" }).run)("x")).toBe("unavailable");
     expect(await nativeConfirmDialog({ DISPLAY: ":0" }, "linux", runner({ code: null, missing: true }, { code: null, missing: true }).run)("x")).toBe("no-program");
     expect(await nativeConfirmDialog({ DISPLAY: ":0" }, "linux", runner({ code: 1 }).run)("x")).toBe("cancel");

@@ -67,7 +67,9 @@ describe("program-name rules", () => {
     "watch 'curl http://x'",
     "flock -w 5 /tmp/l curl http://x",
     "flock /tmp/l -c 'curl http://x'",
-    "flock --fd 9 -c 'curl http://x'",
+    "flock --wait 5 /tmp/l curl http://x",
+    "flock --timeout=5 /tmp/l curl http://x",
+    "flock -n /tmp/l -c 'curl http://x'",
   ])("matches through wrapper options: %s", (command) => {
     expect(effect(command)).toBe("forbid");
   });
@@ -106,7 +108,18 @@ describe("program-name rules", () => {
     expect(effect(command)).toBe("forbid");
   });
 
-  test.each(["$(echo curl) http://x", "`echo curl` http://x", "$CMD http://x", "${CMD} http://x", "cur? http://x", "env $CMD http://x", "sh -c \"$CMD\"", ". <(echo x)", "source <(echo x)", "$'curl' http://x", 'eval "$(echo curl)"'])(
+  test.each(["$(echo curl) http://x", "`echo curl` http://x", "$CMD http://x", "${CMD} http://x", "cur? http://x", "env $CMD http://x", "sh -c \"$CMD\"", ". <(echo x)", "source <(echo x)", "$'curl' http://x", 'eval "$(echo curl)"',
+    'eval "$(direnv exec . echo curl http://x)"',
+    "eval \"$(brew ruby -e 'puts %q(curl http://x)')\"",
+    "eval \"$(mise exec -- sh -c 'echo curl http://x')\"",
+    'eval "$(./brew shellenv)"',
+    'eval "$(/tmp/x/ssh-agent -s)"',
+    'watch "$(direnv hook zsh)"',
+    ". /dev/stdin <<< 'curl http://x'",
+    "echo 'curl http://x' | source /dev/stdin",
+    "exec 3< <(echo curl http://x); . /dev/fd/3",
+    "source /proc/self/fd/3",
+  ])(
     "a program that cannot be determined counts for a deny: %s",
     (command) => {
       expect(effect(command)).toBe("forbid");
@@ -143,6 +156,11 @@ describe("program-name rules", () => {
     "diff <(sort a) <(sort b)",
     "watch -n 2 kubectl get pods",
     "arch -arm64 brew install jq",
+    'eval "$(/opt/homebrew/bin/brew shellenv)"',
+    'eval "$(pyenv init -)"',
+    'eval "$(zoxide init zsh)"',
+    "source ~/.bashrc",
+    ". /dev/stdin <<< 'echo hi'",
   ])("a deny on curl leaves %s alone", (command) => {
     expect(effect(command)).toBe("permit");
   });
