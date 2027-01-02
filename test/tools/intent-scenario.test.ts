@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { allowAllPolicy, decide, fakeRuntime, planArgs, startStubBackend, type FakeRuntime } from "../support/intent-harness.ts";
 import type { SessionID } from "../../src/types.ts";
 import { judged } from "../../src/state/posture.ts";
+import { until } from "../io/helpers/stub.ts";
 
 const { registerPlan } = await import("../../src/tools/intent.ts");
 const { hostFor } = await import("../../src/host.ts");
@@ -434,4 +435,95 @@ describe("intent scenario against a logging stub backend", () => {
     expect(reply).toContain("subagent");
     expect(reply).not.toContain("register_intent_plan");
   });
+});
+
+describe("register_intent_plan across an ArmorIQ login change", () => {
+  let backend: ReturnType<typeof startStubBackend>;
+  let r: FakeRuntime;
+  const LOGIN_CHANGED_REPLY = "Plan not registered: the ArmorIQ login changed while its intent token was being issued";
+
+  beforeAll(async () => {
+    backend = startStubBackend();
+    r = await fakeRuntime(backend.login());
+  });
+
+  afterAll(() => backend.stop());
+
+  const other = () => ({ ...backend.login(), apiKey: "ak_test_other" });
+
+  test("a login change whose revoke fails leaves the session with no plan, so switching back never restores the old token", async () => {
+    const a = backend.login();
+    r.sessions.open(sid("L1"), null, r.mode());
+    backend.queue("/v1/tokens", { delayMs: 400 });
+    backend.queue("/v1/trust/revoke", { status: 500 }, { status: 500 });
+    const reply = registerPlan(r, ctx("L1"), planArgs("bash"), "");
+    await Bun.sleep(100);
+    r.setLogin(other());
+    r.keeper.kick();
+    expect(await reply).toStartWith(LOGIN_CHANGED_REPLY);
+    expect(r.sessions.get(sid("L1")).plan).toBeNull();
+    r.setLogin(a);
+    r.keeper.kick();
+    await Bun.sleep(300);
+    expect(r.sessions.get(sid("L1")).plan).toBeNull();
+    expect(r.sessions.get(sid("L1")).token).toBeNull();
+    expect(await registerPlan(r, ctx("L1"), planArgs("bash"), "")).toStartWith("Intent registered: 1 steps.");
+  }, 15_000);
+
+  test("a revision interrupted by a switch away and back is reported as a login change, and registering again works", async () => {
+    const a = backend.login();
+    r.setLogin(a);
+    r.sessions.open(sid("L3"), null, r.mode());
+    r.sessions.beginMessage(sid("L3"), "l3");
+    expect(await registerPlan(r, ctx("L3", "l3"), planArgs("bash"), "")).toStartWith("Intent registered: 1 steps.");
+    backend.queue("/v1/trust/reanchor", { delayMs: 400 });
+    const reply = registerPlan(r, ctx("L3", "l3"), planArgs("bash", "write"), "also write");
+    await Bun.sleep(100);
+    r.setLogin(other());
+    r.keeper.kick();
+    await Bun.sleep(150);
+    r.setLogin(a);
+    expect(await reply).toStartWith(LOGIN_CHANGED_REPLY);
+    expect(r.sessions.get(sid("L3")).plan).toBeNull();
+    expect(await registerPlan(r, ctx("L3", "l3"), planArgs("bash", "write"), "")).toStartWith("Intent registered: 2 steps.");
+  }, 15_000);
+
+  test("a retry right after a login-changed reply keeps its new token: the old login's late revoke touches only the token it saw", async () => {
+    for (let i = 0; i < 6; i++) {
+      const own = startStubBackend();
+      try {
+        const a = own.login();
+        const rr = await fakeRuntime(a);
+        rr.sessions.open(sid("L4"), null, rr.mode());
+        own.queue("/v1/tokens", { delayMs: 500 });
+        const first = registerPlan(rr, ctx("L4"), planArgs("bash"), "");
+        await Bun.sleep(100);
+        rr.setLogin({ ...a, apiKey: "ak_test_other" });
+        rr.keeper.kick();
+        await until(() => own.paths().includes("/v1/trust/revoke"));
+        rr.setLogin(a);
+        expect(await first).toStartWith(LOGIN_CHANGED_REPLY);
+        expect(await registerPlan(rr, ctx("L4"), planArgs("bash"), "")).toStartWith("Intent registered: 1 steps.");
+        await Bun.sleep(150);
+        expect(own.requests.filter((q) => q.path === "/v1/trust/revoke").map((q) => q.body.token)).toEqual(["jwt-1"]);
+        expect(rr.sessions.get(sid("L4")).token).toMatchObject({ status: "active", jwt: "jwt-2" });
+        await rr.keeper.stop();
+      } finally {
+        own.stop();
+      }
+    }
+  }, 30_000);
+
+  test("the same plan registered again under the new login is issued while the old login's mint is still in flight", async () => {
+    r.setLogin(backend.login());
+    r.sessions.open(sid("L2"), null, r.mode());
+    backend.queue("/v1/tokens", { delayMs: 2_600 });
+    const reply = registerPlan(r, ctx("L2"), planArgs("bash"), "");
+    await Bun.sleep(100);
+    r.setLogin(other());
+    r.keeper.kick();
+    expect(await reply).toStartWith(LOGIN_CHANGED_REPLY);
+    expect(await registerPlan(r, ctx("L2"), planArgs("bash"), "")).toStartWith("Intent registered: 1 steps.");
+    expect(r.sessions.get(sid("L2")).token).toMatchObject({ status: "active" });
+  }, 15_000);
 });
