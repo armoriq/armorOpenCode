@@ -346,13 +346,87 @@ describe("an MCP review hold", () => {
     expect(await attempt(tool, "review-2")).toBeNull();
   });
 
-  test("runs when ArmorIQ answers a plain allow, since the server holds review-required tools itself", async () => {
-    standIn.answer("check", () => ({ status: 200, body: { allowed: true, enforcementAction: "allow", reason: "allowed" } }));
-    expect(await attempt(tool, "review-3")).toBeNull();
+  test("stays held when ArmorIQ answers a plain allow that names no approval", async () => {
+    standIn.answer("check", () => ({ status: 200, body: { allowed: true, enforcementAction: "allow", reason: "tools.default" } }));
+    const stopped = await attempt(tool, "review-3");
+    expect(stopped?.decision).toMatchObject({ kind: "hold", ruleId: "mcp_server.review_required" });
+    expect(stopped?.message).toContain("without naming an approval");
     expect(routed("check")).toHaveLength(1);
     expect(routed("check")[0]!.body).toMatchObject({ tool: "read_note", mcp: "team_notes" });
-    expect(routed("check")[0]!.body).not.toHaveProperty("agent_id");
     expect((routed("check")[0]!.body as { delegation_id?: unknown }).delegation_id).toBeUndefined();
+  });
+
+  test("runs once approved when its arguments hold text outside ASCII", async () => {
+    const note = { filePath: "/w/hello.txt", content: "naïve 日本 \u0007" };
+    standIn.answer("check", () => ({ status: 200, body: { allowed: false, enforcementAction: "hold", reason: "review", approval: { delegationId: "req-u" } } }));
+    expect((await attempt(tool, "review-4", note))?.message).toContain("Approval request req-u");
+    standIn.answer("check", () => ({ status: 200, body: { allowed: true, enforcementAction: "allow", reason: "approved_delegation" } }));
+    expect(await attempt(tool, "review-5", note)).toBeNull();
+    expect((routed("check")[1]!.body as { delegation_id?: unknown }).delegation_id).toBe("req-u");
+  });
+
+  test("two identical retries of one filed call at once run once, and the other stays held", async () => {
+    standIn.answer("check", () => ({ status: 200, body: { allowed: false, enforcementAction: "hold", reason: "review", approval: { delegationId: "req-r" } } }));
+    expect((await attempt(tool, "review-9"))?.message).toContain("Approval request req-r");
+    standIn.answer("check", () => ({ status: 200, body: { allowed: true, enforcementAction: "allow", reason: "approved_delegation" } }));
+    const both = await Promise.all([attempt(tool, "review-10"), attempt(tool, "review-11")]);
+    expect(both.filter((r) => r === null)).toHaveLength(1);
+    expect(both.find((r) => r !== null)?.decision).toMatchObject({ kind: "hold", ruleId: "mcp_server.review_required" });
+    expect(routed("check").filter((r) => (r.body as { delegation_id?: unknown }).delegation_id === "req-r")).toHaveLength(1);
+  });
+
+  test("a filed call that ArmorIQ then blocks is not run on retry by a plain allow", async () => {
+    standIn.answer("check", () => ({ status: 200, body: { allowed: false, enforcementAction: "hold", reason: "review", approval: { delegationId: "req-d" } } }));
+    expect((await attempt(tool, "review-6"))?.message).toContain("Approval request req-d");
+    standIn.answer("check", () => ({ status: 200, body: { allowed: false, enforcementAction: "block", reason: "denied by admin" } }));
+    expect((await attempt(tool, "review-7"))?.decision).toMatchObject({ kind: "deny", code: "policy_v2_block" });
+    standIn.answer("check", () => ({ status: 200, body: { allowed: true, enforcementAction: "allow", reason: "tools.default" } }));
+    expect((await attempt(tool, "review-8"))?.decision).toMatchObject({ kind: "hold", ruleId: "mcp_server.review_required" });
+    expect((routed("check")[2]!.body as { delegation_id?: unknown }).delegation_id).toBeUndefined();
+  });
+});
+
+describe("an MCP review hold whose plan step was not signed under the server", () => {
+  const tool = "team_notes_read_note";
+  const unsignedSid = "ses_unsigned" as SessionID;
+  const allowAll = () => ({ status: 200, body: { allowed: true, enforcementAction: "allow", reason: "tools.default" } });
+  const reviewed = (server: string, name: string) => ({ name, server, schemaHash: null, capabilities: [], reviewRequired: true as const });
+
+  async function planBefore(bundle: Parameters<FakeRuntime["setBundle"]>[0]) {
+    rt.sessions.open(unsignedSid, null, "enforce");
+    const reply = await registerIntentPlan(rt, { sessionID: unsignedSid, messageID: "m1" }, { goal: "read a note", steps: [{ action: tool, arguments: planned }] }, "");
+    expect(reply).toStartWith("Intent registered");
+    expect((routed("mint").at(-1)!.body as { plan: { steps: { mcp: string; tool: string }[] } }).plan.steps).toEqual([expect.objectContaining({ mcp: "opencode", tool })]);
+    rt.setBundle(bundle);
+    standIn.answer("check", allowAll);
+  }
+
+  const call = (callId: string) =>
+    host.toolBefore({ sessionId: unsignedSid, callId, tool, args }).then(
+      () => null,
+      (error: unknown) => {
+        if (!(error instanceof GuardDenied)) throw error;
+        return error;
+      },
+    );
+
+  test("registered before the workspace listed the tool, it is refused and asks for the plan again, and ArmorIQ is not asked", async () => {
+    rt.setBundle(agentWith([], { tools: [] }));
+    await planBefore(agentWith([], { tools: [reviewed("team_notes", "read_note")] }));
+    const stopped = await call("unsigned-1");
+    expect(stopped?.decision).toMatchObject({ kind: "deny", code: "intent_plan_missing", ruleId: "mcp_server.review_required" });
+    expect(stopped?.message).toContain("register_intent_plan again");
+    expect(routed("check")).toHaveLength(0);
+  });
+
+  test("owned by two servers, it stays held as ambiguous, and ArmorIQ is not asked", async () => {
+    const both = agentWith([], { tools: [reviewed("team_notes", "read_note"), reviewed("team", "notes_read_note")] });
+    rt.setBundle(both);
+    await planBefore(both);
+    const stopped = await call("unsigned-2");
+    expect(stopped?.decision).toMatchObject({ kind: "hold", ruleId: "mcp_server.review_required" });
+    expect(stopped?.message).toContain("the MCP tool identity is ambiguous");
+    expect(routed("check")).toHaveLength(0);
   });
 });
 
@@ -429,5 +503,27 @@ describe("a planned MCP tool whose workspace identity changes after the plan is 
     expect((await call("pin-3"))?.message).toContain("Approval request req-42");
     expect(routed("check").at(-1)!.body).toMatchObject({ token: "jwt-1", ...signedAs });
     expect(routed("mint")).toHaveLength(2);
+  });
+
+  const reviewed = (server: string, name: string) => ({ name, server, schemaHash: null, capabilities: [], reviewRequired: true as const });
+
+  for (const [server, name] of [["Team.Notes", "read_note"], ["team", "notes_read_note"]] as const) {
+    test(`a review hold now named as tool ${name} of server ${server}, not as the plan signed it, is refused and asks for the plan again, and ArmorIQ is not asked`, async () => {
+      standIn.answer("check", () => ({ status: 200, body: { allowed: true, enforcementAction: "allow", reason: "tools.default" } }));
+      rt.setBundle(agentWith([], { tools: [reviewed(server, name)] }));
+      const stopped = await call(`pin-${server}`);
+      expect(stopped?.decision).toMatchObject({ kind: "deny", code: "intent_plan_missing", ruleId: "mcp_server.review_required" });
+      expect(stopped?.message).toContain(`tool ${name} of server ${server}`);
+      expect(routed("check")).toHaveLength(0);
+    });
+  }
+
+  test("a second server that takes the same name after the plan was signed keeps the review hold as ambiguous, and ArmorIQ is not asked", async () => {
+    standIn.answer("check", () => ({ status: 200, body: { allowed: true, enforcementAction: "allow", reason: "tools.default" } }));
+    rt.setBundle(agentWith([], { tools: [reviewed("team_notes", "read_note"), reviewed("team", "notes_read_note")] }));
+    const stopped = await call("pin-5");
+    expect(stopped?.decision).toMatchObject({ kind: "hold", ruleId: "mcp_server.review_required" });
+    expect(stopped?.message).toContain("the MCP tool identity is ambiguous");
+    expect(routed("check")).toHaveLength(0);
   });
 });

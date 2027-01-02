@@ -4,6 +4,7 @@ import { toAuditRow } from "./core/audit.ts";
 import type { BuiltinContext } from "./core/builtin-rules.ts";
 import { capabilityOf, type Capability } from "./core/capability.ts";
 import { decide } from "./core/decide.ts";
+import { heldCallKey } from "./core/held-call.ts";
 import { decideFromBundle, MCP_REVIEW_RULE, planStepOf, type V2Outcome } from "./core/v2-decision.ts";
 import { stepUsage, titleFromSession } from "./core/usage.ts";
 import { createCredentials, savedLogins, type Credentials } from "./io/credentials.ts";
@@ -87,6 +88,21 @@ const UNPLANNED = {
 } as const;
 
 export const UNREACHABLE_HINT = "the ArmorIQ backend is unreachable, so only read calls run. Run `/armor status` to check it, then retry.";
+
+const heldChecks = new Map<string, Promise<void>>();
+
+function serially<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const next = (heldChecks.get(key) ?? Promise.resolve()).then(run);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  heldChecks.set(key, settled);
+  void settled.then(() => {
+    if (heldChecks.get(key) === settled) heldChecks.delete(key);
+  });
+  return next;
+}
 
 export class Runtime {
   readonly sessions: SessionStore;
@@ -220,7 +236,19 @@ export class Runtime {
   private async resolveV2Hold(login: Login, call: ToolCall, hold: Extract<Decision, { kind: "hold" }>, reviewTool?: { name: string; server: string }): Promise<Decision> {
     const { approvable, ...held } = hold;
     const signed = this.sessions.root(call.sessionId).plan?.steps.find((s) => s.tool === call.tool)?.signedAs;
-    if (hold.ruleId === MCP_REVIEW_RULE && !reviewTool && !signed) return { ...held, reason: `${hold.reason}; the MCP tool identity is ambiguous` };
+    const review = hold.ruleId === MCP_REVIEW_RULE;
+    const policy = hold.policy ? { policy: hold.policy } : {};
+    if (review && !reviewTool) return { ...held, reason: `${hold.reason}; the MCP tool identity is ambiguous` };
+    if (review && reviewTool && signed && (signed.mcp !== reviewTool.server || signed.tool !== reviewTool.name)) {
+      const as = signed.mcp === AGENT_ID ? "an OpenCode tool" : `tool ${signed.tool} of server ${signed.mcp}`;
+      return {
+        kind: "deny",
+        code: "intent_plan_missing",
+        reason: `${hold.reason}, but the plan signed this step as ${as}, and the workspace now names tool ${reviewTool.name} of server ${reviewTool.server}. Call register_intent_plan again so the step is signed under that server, then retry`,
+        ruleId: hold.ruleId,
+        ...policy,
+      };
+    }
     const edge = readyEdge(login);
     if (!edge) return { ...held, reason: `${hold.reason}; ArmorIQ is not signed in, so no approval request can be filed` };
     const step = signed ?? (reviewTool ? { mcp: reviewTool.server, tool: reviewTool.name } : this.planStep(call.tool));
@@ -229,21 +257,25 @@ export class Runtime {
       return { kind: "deny", code: "intent_drift", reason: `${hold.reason}, but the call's "${unplanned.argument}" argument ${UNPLANNED[unplanned.reason]} (step ${unplanned.step + 1} of the plan, ${unplanned.reason}). Call the tool as planned, or revise the plan with register_intent_plan to state it`, ruleId: hold.ruleId, ...(hold.policy ? { policy: hold.policy } : {}) };
     }
     let answer: HoldAnswer;
+    let filed = false;
     try {
-      answer = await plugin().checkHeldCall(edge, this.keeper.storeFor(edge), this.sessions.root(call.sessionId).id, {
-        ...step,
-        arguments: { ...call.args },
-        ...(login.email ? { userEmail: login.email } : {}),
-      });
+      const store = this.keeper.storeFor(edge);
+      const sessionId = this.sessions.root(call.sessionId).id;
+      const checked = { ...step, arguments: { ...call.args } };
+      const key = heldCallKey(checked);
+      ({ filed, answer } = await serially(`${sessionId}\0${key}`, async () => ({
+        filed: review && (await store.read(sessionId))?.holdMemo?.[key] !== undefined,
+        answer: await plugin().checkHeldCall(edge, store, sessionId, { ...checked, ...(login.email ? { userEmail: login.email } : {}) }),
+      })));
       if (answer.kind !== "no_token") this.posture.note(login, { status: answer.kind === "retry_later" ? 429 : 200 });
     } catch (error) {
       this.posture.note(login, error);
       const why = (error instanceof Error ? error.message : String(error)).split(login.apiKey).join("[redacted]").slice(0, 200);
       return { ...held, reason: `${hold.reason}; the ArmorIQ check failed (${why}). Retry later` };
     }
-    const policy = hold.policy ? { policy: hold.policy } : {};
     switch (answer.kind) {
       case "allow":
+        if (review && !filed) return { ...held, reason: `${hold.reason}; ArmorIQ allowed the call without naming an approval, so it stays held until a workspace admin reviews the server` };
         return { kind: "allow", stepIndex: approvable!.stepIndex, paramMismatch: approvable!.paramMismatch, ...policy };
       case "block":
         return { kind: "deny", code: "policy_v2_block", reason: answer.reason || "blocked by ArmorIQ", ruleId: hold.ruleId, ...policy };
